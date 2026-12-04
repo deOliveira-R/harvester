@@ -1,0 +1,14 @@
+.env
+.env.*
+!.env.example
+config/*.json
+!config/*.example.json
+!config/journals.json
+data/
+logs/
+staging/
+.venv/
+__pycache__/
+*.py[cod]
+*.sqlite
+*.sqlite-*

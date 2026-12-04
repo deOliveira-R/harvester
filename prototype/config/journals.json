@@ -1,0 +1,43 @@
+[
+  {
+    "key": "annals-of-nuclear-energy",
+    "title": "Annals of Nuclear Energy",
+    "print_issn": "0306-4549",
+    "online_issn": "1873-2100",
+    "start_year": 1975,
+    "notes": "Formerly Annals of Nuclear Science and Engineering."
+  },
+  {
+    "key": "progress-in-nuclear-energy",
+    "title": "Progress in Nuclear Energy",
+    "print_issn": "0149-1970",
+    "online_issn": "1878-4224",
+    "start_year": 1977,
+    "notes": ""
+  },
+  {
+    "key": "nuclear-engineering-and-design",
+    "title": "Nuclear Engineering and Design",
+    "print_issn": "0029-5493",
+    "online_issn": "1872-759X",
+    "start_year": 1965,
+    "notes": "Formerly known as Nuclear Structural Engineering."
+  },
+  {
+    "key": "nuclear-data-sheets",
+    "title": "Nuclear Data Sheets",
+    "print_issn": "0090-3752",
+    "online_issn": "1095-9904",
+    "start_year": 1971,
+    "notes": ""
+  },
+  {
+    "key": "journal-of-nuclear-materials",
+    "title": "Journal of Nuclear Materials",
+    "print_issn": "0022-3115",
+    "online_issn": "",
+    "start_year": 1959,
+    "notes": ""
+  }
+]
+
