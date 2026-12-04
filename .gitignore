@@ -12,3 +12,4 @@ __pycache__/
 *.py[cod]
 *.sqlite
 *.sqlite-*
+*.egg-info/

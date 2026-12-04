@@ -1,0 +1,314 @@
+"""harvester: inventory, fetch, probe, journals, status.
+
+    harvester inventory --publisher elsevier --journal KEY --year 2003
+    harvester inventory --publisher elsevier --journal KEY --whole-journal
+    harvester fetch     --publisher elsevier --pii S0149-1970(02)00098-7
+    harvester fetch     --publisher elsevier --xml article.xml --pdf main.pdf
+    harvester probe     --publisher elsevier [--quick]
+    harvester journals  list | import-catalog --catalog FILE | enrich
+    harvester status    inventory | catalog | downloads
+
+`deliver` (C1) arrives in H1.
+"""
+
+import argparse
+import json
+import sys
+from datetime import datetime
+from pathlib import Path
+from typing import Any, List, Optional
+
+from harvester import publishers
+from harvester.core import db, staging
+from harvester.core.catalog import parse_publisher_catalog
+from harvester.core.config import ConfigSource, HarvesterSettings
+from harvester.core.db import Journal, Publisher
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="harvester", description=__doc__.split("\n")[0])
+    parser.add_argument("--config", type=Path, default=None, help="Site config JSON (default config/harvester.json).")
+    parser.add_argument("--env-file", type=Path, default=Path(".env"), help="Optional .env file.")
+    parser.add_argument("--db", type=Path, default=None, help="Database path (default from config).")
+    parser.add_argument("--journals", type=Path, default=db.DEFAULT_JOURNALS_PATH, help="Journal seed file.")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    def with_publisher(p: argparse.ArgumentParser) -> argparse.ArgumentParser:
+        p.add_argument("--publisher", required=True, help="Publisher key, e.g. elsevier.")
+        return p
+
+    inv = with_publisher(sub.add_parser("inventory", help="List a publisher's works per journal."))
+    target = inv.add_mutually_exclusive_group(required=True)
+    target.add_argument("--journal", help="Journal key.")
+    target.add_argument("--all-journals", action="store_true", help="Every journal of this publisher.")
+    inv.add_argument("--priority", action="append", default=None, help="With --all-journals: only these priorities.")
+    years = inv.add_mutually_exclusive_group(required=True)
+    years.add_argument("--year", type=int, help="One publication year.")
+    years.add_argument("--start-year", type=int, help="First year of a range (end: --end-year or this year).")
+    years.add_argument("--all-years", action="store_true", help="Each journal's start_year to --end-year, one query per year.")
+    years.add_argument("--whole-journal", action="store_true", help="The whole journal in one cursor-paged query.")
+    inv.add_argument("--end-year", type=int, default=None)
+    inv.add_argument("--page-size", type=int, default=None, help="Records per page (default 200, the Scopus maximum).")
+    inv.add_argument("--limit", type=int, default=0, help="Max records per shard; 0 means all.")
+    inv.add_argument("--view", default="STANDARD")
+    inv.add_argument("--rerun-complete", action="store_true", help="--whole-journal: redo complete journals.")
+    inv.add_argument("--dry-run", action="store_true", help="Print the planned queries; no API calls.")
+
+    fetch = with_publisher(sub.add_parser("fetch", help="Fetch (or register) one article's XML and classify it."))
+    ident = fetch.add_mutually_exclusive_group(required=True)
+    ident.add_argument("--doi")
+    ident.add_argument("--pii")
+    ident.add_argument("--eid")
+    ident.add_argument("--xml", type=Path, help="Register an XML file already on disk instead of fetching.")
+    fetch.add_argument("--pdf", type=Path, default=None, help="PDF already on disk for the same work.")
+    fetch.add_argument("--view", default=None)
+    fetch.add_argument("--journal", default=None, help="Journal key, when the XML doesn't identify it.")
+    fetch.add_argument("--output", type=Path, default=None, help="Where to write the fetched XML.")
+
+    probe = with_publisher(sub.add_parser("probe", help="Check which publisher APIs the credentials can use."))
+    probe.add_argument("--quick", action="store_true", help="One low-volume request instead of the full audit.")
+    probe.add_argument("--output", type=Path, default=None, help="Audit report path (default data/<publisher>_capability_audit.json).")
+
+    journals = sub.add_parser("journals", help="Journal catalog.")
+    jsub = journals.add_subparsers(dest="journals_command", required=True)
+    jsub.add_parser("list", help="Journals with work counts.")
+    imp = jsub.add_parser("import-catalog", help="Import a site publisher catalog file.")
+    imp.add_argument("--catalog", type=Path, required=True)
+    enrich = with_publisher(jsub.add_parser("enrich", help="Resolve journals to publisher source IDs and coverage."))
+    enrich.add_argument("--priority", action="append", default=None)
+    enrich.add_argument("--journal", default=None)
+    enrich.add_argument("--limit", type=int, default=0)
+    enrich.add_argument("--force", action="store_true")
+    enrich.add_argument("--dry-run", action="store_true")
+
+    status = sub.add_parser("status", help="Summaries.")
+    status.add_argument("what", choices=["inventory", "catalog", "downloads", "config"])
+    return parser
+
+
+def _seed(conn: Any, journals_path: Path) -> None:
+    """Create the schema and load the journal seed file, as the prototype's init-db did."""
+    db.initialize(conn)
+    for adapter in publishers.adapters().values():
+        db.upsert_publisher(conn, Publisher(key=adapter.key, name=adapter.name, platform=adapter.platform))
+    if journals_path.exists():
+        db.upsert_journals(conn, db.load_journals(journals_path))
+
+
+def _select_journals(conn: Any, args: argparse.Namespace) -> List[Journal]:
+    selected = db.load_journals_from_database(
+        conn, args.publisher, priorities=args.priority, journal_key=args.journal
+    )
+    if args.journal and not selected:
+        raise SystemExit("Unknown journal key for %s: %s" % (args.publisher, args.journal))
+    return selected
+
+
+def _plan(journals: List[Journal], args: argparse.Namespace) -> List[tuple]:
+    if args.whole_journal:
+        return [(journal, None) for journal in journals]
+    end_year = args.end_year or datetime.now().year
+    plan = []
+    for journal in journals:
+        if args.year:
+            first, last = args.year, args.year
+        elif args.all_years:
+            if journal.start_year is None:
+                raise SystemExit("Journal %s has no start_year configured." % journal.key)
+            first, last = journal.start_year, end_year
+        else:
+            first, last = args.start_year, end_year
+        if last < first:
+            raise SystemExit("End year %s is before start year %s for %s." % (last, first, journal.key))
+        plan.extend((journal, year) for year in range(first, last + 1))
+    return plan
+
+
+def cmd_inventory(args: argparse.Namespace, source: ConfigSource, db_path: Path) -> int:
+    with db.connect(db_path) as conn:
+        _seed(conn, args.journals)
+        plan = _plan(_select_journals(conn, args), args)
+        if args.dry_run:
+            adapter_cls = publishers.adapters()[args.publisher]
+            for journal, year in plan:
+                print("%s %s | %s | %s" % (
+                    journal.key, year if year is not None else "all", journal.title,
+                    adapter_cls.journal_query(journal, year),
+                ))
+            print("Planned shards: %s (minimum API requests: %s)" % (len(plan), len(plan)))
+            return 0
+
+        adapter = publishers.load(args.publisher, source)
+        for journal, year in plan:
+            options = {"page_size": args.page_size or 200, "limit": args.limit, "view": args.view}
+            if year is None:
+                options["skip_complete"] = not args.rerun_complete
+            result = adapter.inventory(conn, journal, year, **options)
+            print("%s %s: seen=%s unique=%s total=%s complete=%s%s" % (
+                journal.key, year if year is not None else "all", result["seen"], result["unique"],
+                result["total_results"], "yes" if result["complete"] else "no",
+                " skipped" if result.get("skipped") else "",
+            ))
+        _print_quota(adapter)
+    return 0
+
+
+def _print_quota(adapter: Any) -> None:
+    from harvester.publishers.elsevier.client import format_quota
+
+    if hasattr(adapter.client, "quota"):
+        print(format_quota(adapter.client.quota))
+
+
+def cmd_fetch(args: argparse.Namespace, source: ConfigSource, settings: HarvesterSettings, db_path: Path) -> int:
+    with db.connect(db_path) as conn:
+        _seed(conn, args.journals)
+        if args.xml:
+            from harvester.publishers.elsevier import article_retrieval
+
+            result = article_retrieval.register_article_xml(
+                conn, staging.describe(args.xml), pdf_path=args.pdf, journal_key=args.journal
+            )
+        else:
+            adapter = publishers.load(args.publisher, source)
+            identifier = {name: getattr(args, name) for name in ("doi", "pii", "eid") if getattr(args, name)}
+            (value,) = identifier.values()
+            from harvester.publishers.elsevier.article_retrieval import safe_name
+
+            output = args.output or settings.data_dir / args.publisher / safe_name(value) / "article.xml"
+            result = adapter.fetch(conn, identifier, output, view=args.view, pdf_path=args.pdf, journal_key=args.journal)
+            print("Wrote article XML to %s" % output)
+            _print_quota(adapter)
+    print("%s | %s | xml=%s | pdf_required=%s | pdf=%s | sha256=%s | %s" % (
+        result["publisher_key"], result["work_key"], result["xml_kind"], result["pdf_required"],
+        result["pdf_status"], result["sha256"][:12], result["title"],
+    ))
+    return 0
+
+
+def cmd_probe(args: argparse.Namespace, source: ConfigSource, settings: HarvesterSettings) -> int:
+    adapter = publishers.load(args.publisher, source)
+    if args.quick:
+        from harvester.publishers.elsevier.client import api_url
+
+        url = api_url("content/search/scopus", {"query": 'TITLE-ABS-KEY("elsevier")', "count": 1})
+        total = adapter.client.get_json(url).get("search-results", {}).get("opensearch:totalResults")
+        print("API test ok: %s matching Scopus records." % total)
+        _print_quota(adapter)
+        return 0
+
+    from harvester.publishers.elsevier.probe import print_capability_audit, write_capability_audit
+
+    audit = adapter.probe()
+    output = args.output or settings.data_dir / ("%s_capability_audit.json" % args.publisher)
+    write_capability_audit(audit, output)
+    print_capability_audit(audit)
+    print("Wrote capability audit to %s" % output)
+    return 0
+
+
+def cmd_journals(args: argparse.Namespace, source: ConfigSource, db_path: Path) -> int:
+    with db.connect(db_path) as conn:
+        _seed(conn, args.journals)
+        if args.journals_command == "list":
+            for row in db.journal_counts(conn):
+                print("%s | %s | %s | %s | works=%s | years=%s-%s" % (
+                    row["publisher_key"], row["priority"] or "", row["journal_key"], row["title"],
+                    row["works"], row["first_year"] or "", row["last_year"] or "",
+                ))
+            return 0
+
+        if args.journals_command == "import-catalog":
+            publisher, journals = parse_publisher_catalog(args.catalog)
+            db.upsert_publisher(conn, publisher)
+            db.upsert_journals(conn, journals)
+            print("Imported %s journals for %s/%s into %s." % (len(journals), publisher.name, publisher.platform, db_path))
+            return 0
+
+        selected = db.load_journals_from_database(conn, args.publisher, args.priority, args.journal)
+        if args.limit:
+            selected = selected[: args.limit]
+        if args.dry_run:
+            for journal in selected:
+                print("%s | %s | %s" % (journal.priority, journal.key, journal.title))
+            print("Selected journals: %s" % len(selected))
+            return 0
+        adapter = publishers.load(args.publisher, source)
+        matched = unmatched = 0
+        for journal in selected:
+            result = adapter.enrich(conn, journal, force=args.force)
+            conn.commit()
+            if result["status"] in {"matched", "already_matched"}:
+                matched += 1
+            else:
+                unmatched += 1
+            print("%s | %s | %s | %s" % (journal.key, result["status"], result.get("source_id", ""),
+                                         result.get("serial_title", journal.title)))
+        print("Enrichment complete: matched=%s unmatched=%s" % (matched, unmatched))
+        _print_quota(adapter)
+    return 0
+
+
+def cmd_status(args: argparse.Namespace, source: ConfigSource, settings: HarvesterSettings, db_path: Path) -> int:
+    if args.what == "config":
+        print("Data directory: %s" % settings.data_dir)
+        print("Database: %s" % db_path)
+        for key in publishers.adapters():
+            try:
+                adapter = publishers.load(key, source)
+            except RuntimeError as exc:
+                print("%s: not configured (%s)" % (key, exc))
+                continue
+            s = adapter.settings
+            print("%s: api key configured, institutional token %s, %s req/s, timeout %ss, retries %s" % (
+                key, "configured" if s.inst_token else "not set", s.max_requests_per_second,
+                s.request_timeout_seconds, s.max_retries,
+            ))
+        return 0
+
+    with db.connect(db_path) as conn:
+        _seed(conn, args.journals)
+        if args.what == "inventory":
+            for row in db.inventory_summary(conn):
+                print("%s | %s | %s | works=%s | publisher_id=%s | doi=%s | source_seen=%s/%s | shard=%s" % (
+                    row["publisher_key"], row["journal_key"], row["year"], row["works"],
+                    row["with_publisher_id"], row["with_doi"],
+                    "" if row["source_seen"] is None else row["source_seen"],
+                    "" if row["source_total"] is None else row["source_total"],
+                    row["shard_status"] or "unknown",
+                ))
+        elif args.what == "catalog":
+            for row in db.catalog_summary(conn):
+                print("%s | %s%s | journals=%s | P0=%s P1=%s P2=%s P3=%s | harvestable=%s | works=%s" % (
+                    row["publisher_key"], row["publisher_name"],
+                    (" / " + row["platform"]) if row["platform"] else "", row["journals"],
+                    row["p0"], row["p1"], row["p2"], row["p3"], row["harvestable"], row["works"],
+                ))
+        else:
+            for row in db.download_summary(conn):
+                print("%s | xml=%s/%s | pdf=%s required=%s | works=%s" % (
+                    row["publisher_key"], row["xml_status"], row["xml_kind"], row["pdf_status"],
+                    row["pdf_required"], row["works"],
+                ))
+    return 0
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    args = build_parser().parse_args(argv)
+    source = ConfigSource.load(args.config, args.env_file)
+    settings = HarvesterSettings.load(source)
+    db_path = args.db or settings.db_path
+
+    if args.command == "inventory":
+        return cmd_inventory(args, source, db_path)
+    if args.command == "fetch":
+        return cmd_fetch(args, source, settings, db_path)
+    if args.command == "probe":
+        return cmd_probe(args, source, settings)
+    if args.command == "journals":
+        return cmd_journals(args, source, db_path)
+    return cmd_status(args, source, settings, db_path)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

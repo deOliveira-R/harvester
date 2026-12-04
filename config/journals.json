@@ -5,6 +5,8 @@
     "print_issn": "0306-4549",
     "online_issn": "1873-2100",
     "start_year": 1975,
+    "priority": "P0",
+    "scopus_source_id": "29363",
     "notes": "Formerly Annals of Nuclear Science and Engineering."
   },
   {
@@ -13,6 +15,8 @@
     "print_issn": "0149-1970",
     "online_issn": "1878-4224",
     "start_year": 1977,
+    "priority": "P0",
+    "scopus_source_id": "13182",
     "notes": ""
   },
   {
@@ -21,6 +25,8 @@
     "print_issn": "0029-5493",
     "online_issn": "1872-759X",
     "start_year": 1965,
+    "priority": "P0",
+    "scopus_source_id": "17882",
     "notes": "Formerly known as Nuclear Structural Engineering."
   },
   {
@@ -40,4 +46,3 @@
     "notes": ""
   }
 ]
-
