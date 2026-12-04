@@ -84,9 +84,11 @@ publisher. Those are H1 and later.
   `~/imports/elsevier_access_zip/extracted/elsevier_access/data/inventory/articles.sqlite`.
   Open it with `?mode=ro`. Also there: `data/inventory/audits/` (capability audit, extraction
   bake-off) and two downloaded articles under `data/elsevier/`.
-- Credentials: the prototype's `.env` in the same folder holds the Elsevier API key and the
-  institutional token. Read it to check which keys are set; never print values, never commit them,
-  never send them anywhere but Elsevier's API.
+- Credentials: the prototype's `.env` (Elsevier API key and institutional token) is only inside
+  the zip, `~/imports/elsevier_access_zip/elsevier_access.zip`, member `elsevier_access/.env`. A
+  copy is extracted to this repo's root as `.env` (git-ignored, mode 600), where the CLI reads it.
+  Recreate it with `unzip -p <zip> elsevier_access/.env > .env`. Never print values, never commit
+  them, never send them anywhere but Elsevier's API.
 - `/home` has only a few GB free. Don't copy the inventory; read it in place.
 
 ## Rules
@@ -109,6 +111,8 @@ Contract changes are proposed to that session, and land in the Grimoire repo.
 
 ```bash
 python3.12 -m venv .venv && . .venv/bin/activate
-pip install -r prototype/requirements.txt    # until H0 writes pyproject.toml
-pytest
+pip install -e '.[test]'
+pytest                                        # offline
+HARVESTER_PROTOTYPE_DB=~/imports/elsevier_access_zip/extracted/elsevier_access/data/inventory/articles.sqlite \
+  pytest -m live -s                           # criterion 1, ~6 min at 1 req/s
 ```

@@ -1,4 +1,8 @@
-"""Capability probes for an Elsevier API key and institutional token."""
+"""Capability probes for an Elsevier API key and institutional token.
+
+Ported from the prototype's capabilities.py. Each probe is one GET, paced by the
+configured rate limit and never retried, so the report shows what the API answers.
+"""
 
 import json
 import re
@@ -10,9 +14,7 @@ from typing import Any, Dict, Iterable, List, Optional
 from urllib.parse import quote
 
 import requests
-from elsapy import version
-
-from .config import ElsevierSettings
+from .client import USER_AGENT, ElsevierSettings
 
 
 API_BASE = "https://api.elsevier.com"
@@ -232,7 +234,7 @@ def _headers(settings: ElsevierSettings, accept: str) -> Dict[str, str]:
     headers = {
         "X-ELS-APIKey": settings.api_key,
         "Accept": accept,
-        "User-Agent": "elsapy-v%s capability-audit" % version,
+        "User-Agent": USER_AGENT + " capability-audit",
     }
     if settings.inst_token:
         headers["X-ELS-Insttoken"] = settings.inst_token
