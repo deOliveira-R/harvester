@@ -33,11 +33,26 @@ python3.12 -m venv .venv && . .venv/bin/activate
 pip install -e '.[test]'
 pytest                       # offline tests
 harvester status config      # which credentials are set (never prints them)
-harvester inventory --publisher elsevier --journal progress-in-nuclear-energy --year 2003
-harvester inventory --publisher elsevier --all-journals --priority P0 --whole-journal
+harvester inventory --publisher elsevier --journal progress-in-nuclear-energy --all-years
+harvester inventory --publisher elsevier --source scopus --all-journals --priority P0 --whole-journal
 harvester fetch --publisher elsevier --pii "S0149-1970(02)00098-7"
+harvester fetch --publisher elsevier --journal progress-in-nuclear-energy --year 2024 --limit 10
+harvester status downloads
 harvester probe --publisher elsevier --quick
 ```
+
+**Elsevier.** The inventory comes from ScienceDirect's Article Metadata API by default: it lists
+what ScienceDirect holds, which is what can be fetched. `--source scopus` uses Scopus Search, as
+the prototype did. For every work, `fetch` gets:
+
+- the article XML, of whatever kind exists, classified as `structured` (sectioned body), `raw`
+  (the whole text in one unsectioned block, typical of scanned-era articles), `partial`,
+  `metadata_only`, or `none` when there is no XML;
+- the PDF, always, from Object Retrieval. For raw or missing XML it is the text source. For
+  structured XML it is kept as a reference for evaluating and training OCR.
+
+A PDF is about 2 MB, so a whole journal is gigabytes. Run bulk fetches where publisher content
+may be stored (D37), not on a personal machine.
 
 Credentials come from the environment, a `.env` file (`ELSEVIER_API_KEY`, `ELSEVIER_INST_TOKEN`)
 or the site config (`config/harvester.example.json` shows the shape). `config/journals.json` is the

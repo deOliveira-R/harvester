@@ -58,6 +58,13 @@ def test_work_row_shape(conn, pne):
     assert data["scopus_entry"]["dc:title"] == "Synthetic work 1"
 
 
+def test_formatted_pii_is_unformatted_in_the_key(conn, pne):
+    entry = scopus_entry(6)
+    entry["pii"] = "0149-1970(77)90115-9"
+    si.inventory_year(FakeScopus([entry]), conn, pne, 1977)
+    assert tuple(conn.execute("SELECT work_key, publisher_id FROM works").fetchone()) == ("0149197077901159",) * 2
+
+
 def test_work_key_falls_back_to_doi(conn, pne):
     si.inventory_year(FakeScopus([scopus_entry(5, pii=False)]), conn, pne, 2003)
     assert conn.execute("SELECT work_key FROM works").fetchone()[0] == "10.1016/synthetic.5"
@@ -118,3 +125,90 @@ def test_enrich_records_scopus_source(conn):
     assert jnm.online_issn == "1873-4820"
     assert jnm.publisher_data["scopus_coverage_end_year"] == 2026
     assert "scopus_enrichment_error" not in jnm.publisher_data
+
+
+# --- ScienceDirect Article Metadata inventory --------------------------------
+
+from harvester.publishers.elsevier import sciencedirect_inventory as sd  # noqa: E402
+
+
+def sd_entry(n, year=2014, pub_type="fla"):
+    return {
+        "dc:identifier": "DOI:10.1016/sd.%d" % n,
+        "eid": "1-s2.0-S01491970%08d" % n,
+        "pii": "S0149-1970(%02d)%05d-%d" % (year % 100, n, n % 10),
+        "prism:doi": "10.1016/sd.%d" % n,
+        "dc:title": "SD work %d" % n,
+        "dc:creator": [{"@_fa": "true", "$": "Author %d" % n}],
+        "prism:publicationName": "Progress in Nuclear Energy",
+        "prism:issn": "01491970",
+        "prism:volume": "77",
+        "prism:coverDate": "%d-11-01" % year,
+        "prism:startingPage": "10", "prism:endingPage": "20",
+        "pubType": pub_type,
+        "dc:description": "Abstract %d" % n,
+        "authors": {"author": [{"$": "A. One"}, {"$": "B. Two"}]},
+        "openaccess": "0",
+    }
+
+
+class FakeMetadata:
+    def __init__(self, entries):
+        self.entries, self.urls = entries, []
+        self.quota = {"limit": "20000", "remaining": "1", "reset": None, "status": None}
+
+    def get_json(self, url):
+        from urllib.parse import parse_qs, urlparse
+        self.urls.append(url)
+        q = {k: v[0] for k, v in parse_qs(urlparse(url).query).items()}
+        start, count = int(q["start"]), int(q["count"])
+        return {"search-results": {"opensearch:totalResults": str(len(self.entries)),
+                                   "entry": self.entries[start:start + count]}}
+
+
+def test_sciencedirect_query_and_url(conn, pne):
+    fake = FakeMetadata([sd_entry(n) for n in range(250)])
+    result = sd.inventory_year(fake, conn, pne, 2014)
+    assert result == {"total_results": 250, "seen": 250, "unique": 250, "complete": True}
+    assert fake.urls[0] == ("https://api.elsevier.com/content/metadata/article?query=issn%2801491970%29"
+                            "+AND+pub-date+IS+2014&count=200&start=0&view=COMPLETE")
+    assert "start=200" in fake.urls[1]
+    shard = conn.execute("SELECT source, status FROM inventory_shards").fetchone()
+    assert tuple(shard) == ("sciencedirect_metadata", "complete")
+
+
+def test_sciencedirect_work_row(conn, pne):
+    sd.inventory_year(FakeMetadata([sd_entry(1)]), conn, pne, 2014)
+    work = conn.execute("SELECT * FROM works").fetchone()
+    assert work["work_key"] == work["publisher_id"] == "S0149197014000011"  # same form as Scopus
+    assert (work["work_type"], work["page_range"], work["publication_year"]) == ("fla", "10-20", 2014)
+    data = json.loads(work["publisher_data"])
+    assert data["sd_eid"] == "1-s2.0-S0149197000000001"
+    assert data["sd_authors"] == ["A. One", "B. Two"]
+    assert data["sd_abstract"] == "Abstract 1"
+    assert work["creator"] == "Author 1"
+
+
+def test_sciencedirect_and_scopus_merge_on_one_work(conn, pne):
+    entry = scopus_entry(1)
+    si.inventory_year(FakeScopus([entry]), conn, pne, 2014)
+    e = sd_entry(1)
+    e["pii"] = "S0149-1970(00)00000-1"  # unformats to S0149197000000001, the Scopus PII
+    sd.inventory_year(FakeMetadata([e]), conn, pne, 2014)
+    assert db.work_count(conn, pne.key) == 1
+    data = json.loads(conn.execute("SELECT publisher_data FROM works").fetchone()[0])
+    assert data["scopus_id"] == "0000000001" and data["sd_eid"]
+
+
+def test_sciencedirect_duplicate_offsets_leave_shard_partial(conn, pne):
+    entries = [sd_entry(n) for n in range(250)]
+    entries[220] = entries[5]
+    sd.inventory_year(FakeMetadata(entries), conn, pne, 2014)
+    shard = conn.execute("SELECT status, seen, unique_works FROM inventory_shards").fetchone()
+    assert tuple(shard) == ("partial", 250, 249)
+
+
+def test_sciencedirect_needs_an_issn(conn):
+    from harvester.core.db import Journal
+    with pytest.raises(ValueError, match="no ISSN"):
+        sd.journal_year_query(Journal(key="x", title="X"), 2014)

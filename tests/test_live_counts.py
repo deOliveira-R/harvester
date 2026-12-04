@@ -1,4 +1,4 @@
-"""H0 criterion 1 (live): `harvester inventory` reproduces the prototype's counts.
+"""H0 criterion 1 (live): `harvester inventory --source scopus` reproduces the prototype's counts.
 
 Runs the real CLI per journal and year for the three D45 journals, then compares
 works per publication year with the prototype inventory (opened read-only):
@@ -45,15 +45,39 @@ def harvested():
     for journal in JOURNALS:
         code = cli.main([
             "--db", str(out), "--journals", str(REPO / "config" / "journals.json"),
-            "inventory", "--publisher", "elsevier", "--journal", journal,
+            "inventory", "--publisher", "elsevier", "--source", "scopus", "--journal", journal,
             "--all-years", "--end-year", str(REPORT_YEAR), "--page-size", "200",
         ])
         assert code == 0
     return out
 
 
+def _scopus_duplicates(conn, journal):
+    """Prototype rows that collapse onto one PII once old PIIs are unformatted.
+
+    Scopus holds some pairs under the same PII and DOI, one with the right title and
+    one with a neighbouring article's (e.g. NED vol. 22, 1972: 9 pairs; NED 1989: 1,
+    a "Conference Review" for a whole conference section). Checked against
+    ScienceDirect 2026-12-04: every title is a ScienceDirect article under its own
+    PII, or no article at all, so one work per PII loses nothing (D49).
+    Returns {year: rows that merge away}.
+    """
+    from harvester.publishers.elsevier.scopus_inventory import unformatted_pii
+    seen, merged = set(), {}
+    for key, year in conn.execute(
+        "SELECT article_key, publication_year FROM articles WHERE journal_key = ? ORDER BY article_key", (journal,)
+    ):
+        k = unformatted_pii(key) if "(" in key else key
+        if k in seen:
+            merged[year] = merged.get(year, 0) + 1
+        seen.add(k)
+    return merged
+
+
 def _prototype_keys(conn, journal):
-    return {k: y for k, y in conn.execute(
+    # The prototype kept old PIIs formatted (0149-1970(77)90115-9); work keys don't.
+    from harvester.publishers.elsevier.scopus_inventory import unformatted_pii
+    return {(unformatted_pii(k) if k.startswith(("S", "0")) and "(" in k else k): y for k, y in conn.execute(
         "SELECT article_key, publication_year FROM articles WHERE journal_key = ?", (journal,))}
 
 
@@ -88,7 +112,9 @@ def test_counts_match_prototype(journal, prototype_db, harvested):
     old = _prototype_keys(prototype_db, journal)
     lost = sorted(k for k, y in old.items() if y is not None and y <= LAST_EXACT_YEAR and k not in now)
     redated = {k: (y, now[k]) for k, y in old.items() if k in now and now[k] != y}
-    explained = {}
+    explained = {y: -n for y, n in _scopus_duplicates(prototype_db, journal).items()}
+    if explained:
+        print("  Scopus duplicate PIIs merged: %s" % explained)
     for y0, y1 in redated.values():
         explained[y0] = explained.get(y0, 0) - 1
         explained[y1] = explained.get(y1, 0) + 1

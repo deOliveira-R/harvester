@@ -116,8 +116,17 @@ def publication_year(cover_date: Optional[str]) -> Optional[int]:
         return None
 
 
+def unformatted_pii(value: Optional[str]) -> str:
+    """0149-1970(77)90115-9 -> 0149197077901159. Scopus gives old PIIs formatted,
+    ScienceDirect and the XML unformatted; work keys always use the unformatted form."""
+    return re.sub(r"[^A-Za-z0-9]+", "", value or "")
+
+
 def work_key(entry: Dict[str, Any]) -> str:
-    for name in ("pii", "prism:doi", "eid", "dc:identifier"):
+    pii = unformatted_pii(entry.get("pii"))
+    if pii:
+        return pii
+    for name in ("prism:doi", "eid", "dc:identifier"):
         value = entry.get(name)
         if value:
             return str(value)
@@ -132,7 +141,7 @@ def normalize_entry(journal_key: str, entry: Dict[str, Any]) -> Dict[str, Any]:
         "journal_key": journal_key,
         "source": ENDPOINT_YEAR,
         "doi": entry.get("prism:doi"),
-        "publisher_id": entry.get("pii"),
+        "publisher_id": unformatted_pii(entry.get("pii")) or None,
         "title": entry.get("dc:title"),
         "creator": entry.get("dc:creator"),
         "publication_name": entry.get("prism:publicationName"),

@@ -30,6 +30,13 @@ Grimoire and its extraction service do that.
   personal machine or a public place, including this repo.
 - **D38**: TDM rights are settled with the publishers (the institutional token has data-mining
   authority). Don't re-litigate them; respect the rate limits.
+- **D48**: the Elsevier adapter uses plain `requests`; elsapy is dropped.
+- **D49**: the Elsevier inventory comes from ScienceDirect's Article Metadata API, per journal
+  and year. Scopus supplies catalog data and citation counts. Works are keyed by the
+  unformatted PII. Scopus Search pages by cursor, never by `start` offsets (offsets lose works).
+- **D50**: fetch always gets the full PDF (Object Retrieval), plus the article XML of whatever
+  kind exists, recording the kind (`structured`, `raw`, `partial`, `metadata_only`, `none`).
+  The PDF is kept even beside structured XML, as OCR ground truth.
 - **D45**: first targets are Progress in Nuclear Energy (6,330 articles), Annals of Nuclear Energy
   (12,686) and Nuclear Engineering and Design (17,854).
 

@@ -1,7 +1,14 @@
-"""Fetch ScienceDirect article XML, classify it, and record the work and its files.
+"""Fetch a ScienceDirect article's XML and PDF, classify the XML, record both.
 
-Ported from the prototype's fetch-article-xml and register-local-article-xml,
-merged: a fetched file and a file already on disk are recorded the same way.
+The flow for every work:
+
+1. Article Retrieval as XML. Classify it: structured (sectioned body, the best RAG
+   source), raw (the full text in one unsectioned block, typical of scanned-era
+   articles), partial, or metadata_only. No XML at all (404) is xml_kind 'none'.
+2. The PDF, always, from Object Retrieval (<eid>-main.pdf). Article Retrieval's own
+   PDF is the first page only. For raw or no XML the PDF is the text source; for
+   structured XML it is kept as the reference for evaluating and training OCR.
+
 Every file goes through harvester.core.staging and gets a sha256.
 """
 
@@ -9,6 +16,8 @@ import re
 from pathlib import Path
 from typing import Any, Dict, Optional
 from urllib.parse import quote, urlencode
+
+import requests
 
 from harvester.core import db, staging
 from harvester.core.db import Journal
@@ -18,7 +27,8 @@ from .client import API_BASE, ElsevierClient
 from .xml_classify import classify_article_xml
 
 PUBLISHER = "elsevier"
-ENDPOINT = "article_retrieval"
+ENDPOINT_XML = "article_retrieval"
+ENDPOINT_PDF = "object_retrieval"
 
 
 def article_retrieval_url(
@@ -41,40 +51,85 @@ def article_retrieval_url(
     return uri
 
 
+def object_url(object_eid: str) -> str:
+    return API_BASE + "content/object/eid/%s" % quote(object_eid, safe="")
+
+
+def main_pdf_eid(xml_bytes: Optional[bytes], sd_eid: Optional[str], pii: Optional[str]) -> Optional[str]:
+    """The PDF's object EID: as the XML names it, else built from the article EID."""
+    if xml_bytes:
+        match = re.search(rb"<xocs:attachment-eid\b[^>]*>\s*([^<\s]+-main\.pdf)\s*</xocs:attachment-eid>", xml_bytes)
+        if match:
+            return match.group(1).decode()
+    if sd_eid:
+        return "%s-main.pdf" % sd_eid
+    if pii:
+        return "1-s2.0-%s-main.pdf" % re.sub(r"[^A-Za-z0-9]+", "", pii)
+    return None
+
+
 def safe_name(value: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]+", "_", value).strip("_")[:160] or "elsevier"
 
 
-def fetch_article_xml(
+def _get(client: ElsevierClient, conn: Any, endpoint: str, url: str, query: str, accept: str):
+    """GET one object; 404 returns None (the publisher has no such object)."""
+    try:
+        response = client.get(url, accept=accept)
+    except requests.HTTPError as exc:
+        status = "not_found" if client.last_status_code == 404 else "error"
+        db.log_request(conn, PUBLISHER, endpoint, query, status, status_message=str(exc)[:500], quota=client.quota)
+        conn.commit()
+        if status == "not_found":
+            return None
+        raise
+    db.log_request(conn, PUBLISHER, endpoint, query, "ok", quota=client.quota)
+    return response
+
+
+def fetch_work(
     client: ElsevierClient,
     conn: Any,
-    output: Path,
+    out_dir: Path,
     doi: Optional[str] = None,
     pii: Optional[str] = None,
     eid: Optional[str] = None,
     view: Optional[str] = None,
-    pdf_path: Optional[Path] = None,
     journal_key: Optional[str] = None,
+    sd_eid: Optional[str] = None,
+    with_pdf: bool = True,
+    work_key: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Download one article's XML to output, then classify and record it."""
-    url = article_retrieval_url(doi=doi, pii=pii, eid=eid, view=view)
+    """Fetch one work's XML (if any) and PDF into out_dir, and record them.
+
+    work_key, when given (batch fetch), is the inventoried work the files belong to;
+    otherwise the work is found by identifier or created from the XML.
+    """
     query = doi or pii or eid or ""
-    try:
-        response = client.get(url, accept="text/xml")
-    except Exception as exc:
-        db.log_request(conn, PUBLISHER, ENDPOINT, query, "error", status_message=str(exc), quota=client.quota)
-        conn.commit()
-        raise
-    db.log_request(conn, PUBLISHER, ENDPOINT, query, "ok", quota=client.quota)
-    staged = staging.write_file(output, response.content)
-    return register_article_xml(
-        conn,
-        staged,
-        pdf_path=pdf_path,
-        journal_key=journal_key,
-        source=ENDPOINT,
-        source_url=url,
-        xml_view=view,
+    xml_url = article_retrieval_url(doi=doi, pii=pii, eid=eid, view=view)
+    xml_response = _get(client, conn, ENDPOINT_XML, xml_url, query, "text/xml")
+    xml_bytes = xml_response.content if xml_response is not None else None
+
+    xml = staging.write_file(out_dir / "article.xml", xml_bytes) if xml_bytes else None
+    pdf = None
+    pdf_url = None
+    if with_pdf:
+        pdf_eid = main_pdf_eid(xml_bytes, sd_eid or (eid if eid and eid.startswith("1-s2.0-") else None), pii)
+        if pdf_eid:
+            pdf_url = object_url(pdf_eid)
+            pdf_response = _get(client, conn, ENDPOINT_PDF, pdf_url, pdf_eid, "application/pdf")
+            if pdf_response is not None:
+                if not pdf_response.content.startswith(b"%PDF"):
+                    raise RuntimeError("Object Retrieval returned a non-PDF body for %s" % pdf_eid)
+                pdf = staging.write_file(out_dir / "main.pdf", pdf_response.content)
+
+    if xml is None and pdf is None:
+        raise RuntimeError("Neither XML nor PDF is available for %s" % query)
+
+    return record_files(
+        conn, xml, pdf, journal_key=journal_key, source=ENDPOINT_XML,
+        xml_url=xml_url, pdf_url=pdf_url or "", xml_view=view,
+        fallback={"doi": doi, "pii": pii}, work_key=work_key,
     )
 
 
@@ -102,68 +157,131 @@ def _work_from_xml(meta: Dict[str, Any], work_key: str, journal_key: str, source
             "scopus_eid": meta["scopus_eid"],
             "article_eid": meta["article_eid"],
             "article_api_url": meta["article_api_url"],
-            "xml_metadata": meta,
         },
     }
 
 
-def register_article_xml(
+def _resolve_work(
     conn: Any,
-    xml: staging.StagedFile,
-    pdf_path: Optional[Path] = None,
+    meta: Optional[Dict[str, Any]],
+    journal_key: Optional[str],
+    source: str,
+    fallback: Dict[str, Optional[str]],
+) -> str:
+    """The work these files belong to: an inventoried one, else one created from the XML."""
+    meta = meta or {}
+    doi = meta.get("doi") or fallback.get("doi") or ""
+    pii = meta.get("pii") or re.sub(r"[^A-Za-z0-9]+", "", fallback.get("pii") or "")
+    work_key = db.find_work_key(conn, PUBLISHER, doi=doi, publisher_id=pii)
+    if work_key:
+        return work_key
+    if not meta:
+        raise ValueError("No XML and no inventoried work for %s; inventory it first." % (doi or pii))
+
+    work_key = meta["pii"] or meta["doi"] or meta["article_eid"]
+    if not work_key:
+        raise ValueError("Could not determine a work key from the XML.")
+    resolved = journal_key or db.journal_key_for_publication(conn, meta["publication_name"], PUBLISHER)
+    if not resolved:
+        resolved = re.sub(r"[^a-z0-9]+", "-", (meta["publication_name"] or "unknown-journal").lower()).strip("-")
+        db.upsert_journals(conn, [Journal(
+            key=resolved, title=meta["publication_name"] or "Unknown Journal",
+            print_issn=meta["issn"], publisher_key=PUBLISHER,
+        )])
+    db.upsert_work(conn, _work_from_xml(meta, work_key, resolved, source))
+    return work_key
+
+
+def record_files(
+    conn: Any,
+    xml: Optional[staging.StagedFile],
+    pdf: Optional[staging.StagedFile],
     journal_key: Optional[str] = None,
     source: str = "local_elsevier_xml",
-    source_url: str = "",
+    xml_url: str = "",
+    pdf_url: str = "",
     xml_view: Optional[str] = None,
+    fallback: Optional[Dict[str, Optional[str]]] = None,
+    work_key: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Classify an article XML file and record it, and an optional PDF, as objects.
+    """Classify the XML (if any) and record the work's XML and PDF as objects."""
+    meta = classify_article_xml(xml.path) if xml else None
+    if not (work_key and db.work_exists(conn, PUBLISHER, work_key)):
+        work_key = _resolve_work(conn, meta, journal_key, source, fallback or {})
+    status = db.record_download(conn, PUBLISHER, work_key, meta, pdf_present=pdf is not None, xml_view=xml_view)
 
-    A work already in the inventory (matched by PII or DOI) keeps its inventory
-    fields; otherwise a work is created from the XML's own metadata.
-    """
-    meta = classify_article_xml(xml.path)
-    work_key = db.find_work_key(conn, PUBLISHER, doi=meta["doi"], publisher_id=meta["pii"])
-    if work_key is None:
-        work_key = meta["pii"] or meta["doi"] or meta["article_eid"]
-        if not work_key:
-            raise ValueError("Could not determine a work key from XML: %s" % xml.path)
-        resolved_journal = journal_key or db.journal_key_for_publication(
-            conn, meta["publication_name"], PUBLISHER
-        )
-        if not resolved_journal:
-            resolved_journal = re.sub(
-                r"[^a-z0-9]+", "-", (meta["publication_name"] or "unknown-journal").lower()
-            ).strip("-")
-            db.upsert_journals(
-                conn,
-                [Journal(
-                    key=resolved_journal,
-                    title=meta["publication_name"] or "Unknown Journal",
-                    print_issn=meta["issn"],
-                    publisher_key=PUBLISHER,
-                )],
-            )
-        db.upsert_work(conn, _work_from_xml(meta, work_key, resolved_journal, source))
-
-    pdf = staging.describe(pdf_path) if pdf_path and pdf_path.exists() else None
-    status = db.record_xml(conn, PUBLISHER, work_key, meta, pdf_present=pdf is not None)
-    if xml_view:
-        conn.execute(
-            "UPDATE works SET xml_view = ? WHERE publisher_key = ? AND work_key = ?",
-            (xml_view, PUBLISHER, work_key),
-        )
-
-    db.upsert_object(
-        conn, PUBLISHER, work_key, role="fulltext_xml", local_path=xml.path, source=source,
-        media_type="text/xml", status="downloaded", xml_kind=meta["xml_kind"],
-        source_url=source_url, sha256=xml.sha256, size_bytes=xml.size_bytes,
-    )
-    if pdf_path:
+    if xml:
         db.upsert_object(
-            conn, PUBLISHER, work_key, role="fulltext_pdf", local_path=pdf_path, source=source,
-            media_type="application/pdf", status="downloaded" if pdf else "pending",
-            sha256=pdf.sha256 if pdf else "", size_bytes=pdf.size_bytes if pdf else None,
+            conn, PUBLISHER, work_key, role="fulltext_xml", local_path=xml.path, source=source,
+            media_type="text/xml", status="downloaded", xml_kind=status["xml_kind"],
+            source_url=xml_url, sha256=xml.sha256, size_bytes=xml.size_bytes,
+        )
+    if pdf:
+        db.upsert_object(
+            conn, PUBLISHER, work_key, role="fulltext_pdf", local_path=pdf.path,
+            source=ENDPOINT_PDF if pdf_url else source, media_type="application/pdf",
+            status="downloaded", source_url=pdf_url, sha256=pdf.sha256, size_bytes=pdf.size_bytes,
         )
     conn.commit()
 
-    return {**meta, **status, "publisher_key": PUBLISHER, "work_key": work_key, "sha256": xml.sha256}
+    title = (meta or {}).get("title") or (conn.execute(
+        "SELECT title FROM works WHERE publisher_key = ? AND work_key = ?", (PUBLISHER, work_key)
+    ).fetchone() or [""])[0]
+    return {
+        **status, "publisher_key": PUBLISHER, "work_key": work_key, "title": title,
+        "xml_sha256": xml.sha256 if xml else "", "pdf_sha256": pdf.sha256 if pdf else "",
+    }
+
+
+def register_local(
+    conn: Any,
+    xml_path: Optional[Path],
+    pdf_path: Optional[Path],
+    journal_key: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Record an XML and/or PDF already on disk (the prototype's register-local-article-xml)."""
+    xml = staging.describe(xml_path) if xml_path else None
+    pdf = staging.describe(pdf_path) if pdf_path and pdf_path.exists() else None
+    return record_files(conn, xml, pdf, journal_key=journal_key)
+
+
+def fetch_batch(
+    client: ElsevierClient,
+    conn: Any,
+    data_dir: Path,
+    journal_key: Optional[str] = None,
+    year: Optional[int] = None,
+    limit: int = 0,
+    retry_failed: bool = False,
+    with_pdf: bool = True,
+    progress=None,
+) -> Dict[str, int]:
+    """Fetch every inventoried work whose download is not complete."""
+    counts: Dict[str, int] = {}
+    for row in db.works_to_fetch(conn, PUBLISHER, journal_key, year, limit, retry_failed):
+        data = db._json_dict(row["publisher_data"])
+        out_dir = data_dir / PUBLISHER / row["journal_key"] / str(row["publication_year"] or "unknown") / safe_name(row["work_key"])
+        try:
+            result = fetch_work(
+                client, conn, out_dir,
+                pii=row["publisher_id"] or None,
+                doi=None if row["publisher_id"] else row["doi"],
+                sd_eid=data.get("sd_eid"),
+                with_pdf=with_pdf,
+                work_key=row["work_key"],
+            )
+            key = "%s+pdf" % result["xml_kind"] if result["pdf_status"] == "downloaded" else "%s, no pdf" % result["xml_kind"]
+        except (requests.HTTPError, requests.RequestException, RuntimeError, ValueError) as exc:
+            conn.execute(
+                "UPDATE works SET download_status = 'failed', last_error = ? WHERE publisher_key = ? AND work_key = ?",
+                (str(exc)[:500], PUBLISHER, row["work_key"]),
+            )
+            conn.commit()
+            key = "failed"
+            if "QUOTA_EXCEEDED" in str(exc):
+                counts[key] = counts.get(key, 0) + 1
+                break
+        counts[key] = counts.get(key, 0) + 1
+        if progress:
+            progress(row, key)
+    return counts

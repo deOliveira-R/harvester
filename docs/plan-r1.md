@@ -1,6 +1,6 @@
 # R1 · Harvester interface (copy)
 
-> Copied from Grimoire's v2 plan (`.claude/plans/v2-living-plan.md`, commit 2227d45), region R1. **The Grimoire plan is authoritative**: if this copy and it disagree, the Grimoire plan wins. Decisions cited as Dnn are in that plan's decision log; the ones Harvester depends on are summarised in this repo's CLAUDE.md.
+> Copied from Grimoire's v2 plan (`.claude/plans/v2-living-plan.md`, commit 864cf7f), region R1. **The Grimoire plan is authoritative**: if this copy and it disagree, the Grimoire plan wins. Decisions cited as Dnn are in that plan's decision log; the ones Harvester depends on are summarised in this repo's CLAUDE.md.
 
 
 Harvester acquires literature from publishers and hands it to Grimoire through contract C1, the Payload API. This section defines C1, its conformance kit, and Harvester's own design as far as Grimoire depends on it. Harvester's code lives in its own repo (D33).
@@ -61,7 +61,7 @@ harvester/
   core/          config, rate limiter, retry, scheduler, staging, db, c1_client, file_server
   publishers/
     base.py      Publisher protocol: inventory(journal, year) · fetch(work) · probe()
-    elsevier/    client (elsapy), scopus_inventory, article_retrieval, xml_classify, probe
+    elsevier/    client (requests), sd_inventory, scopus_catalog, article_retrieval, xml_classify, probe
   roles/edge/    SFTP intake, package check, "what is ready?" endpoint
   cli.py         harvester inventory | fetch | deliver | probe --publisher <name> ...
 ```
@@ -70,8 +70,8 @@ Where the prototype's modules go:
 
 | Prototype module | Destination |
 | --- | --- |
-| `client.py` | rate limiter → `core/`; elsapy wrapper → `elsevier/` |
-| `harvest.py` (1,342 lines) | split into `cli.py`, `scopus_inventory` and `article_retrieval` |
+| `client.py` | rate limiter → `core/`; HTTP client → `elsevier/`, on plain `requests` (D48) |
+| `harvest.py` (1,342 lines) | split into `cli.py`, inventory (ScienceDirect, D49), Scopus catalog enrichment and `article_retrieval` |
 | `inventory.py` | schema → `core/db`, with `publisher_key` on every row; XML classification → `elsevier/xml_classify` |
 | `capabilities.py` | → `elsevier/probe`, behind a generic `harvester probe` command |
 | `epub_tei.py`, `tei_html.py`, bake-off outputs | **leave Harvester**: to the extraction service (D35) and Grimoire's parser test set |
@@ -81,6 +81,9 @@ Where the prototype's modules go:
 Elsevier comes first:
 
 - ScienceDirect and Scopus are one adapter, using the same API key and institutional token.
+- **Inventory** comes from ScienceDirect's Article Metadata API, per journal and year. Scopus supplies catalog data and citation counts (D49).
+- **Fetch** takes the full PDF for every work, plus the article XML of whatever kind exists, with the kind recorded (D50).
+- **Keys:** works are keyed by the unformatted PII (e.g. `S0149197002000987`), never the formatted form (`S0149-1970(02)00098-7`).
 - The May 2026 capability audit got HTTP 200 from every retrieval API (Scopus Search, Abstract, Serial Title, ScienceDirect Search, Article Metadata, Article Retrieval in XML, text, JSON, PDF and page PNG, Object Retrieval).
 - Hosting-permission and entitlement endpoints returned 403.
 

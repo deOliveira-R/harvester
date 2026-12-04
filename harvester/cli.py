@@ -1,8 +1,9 @@
 """harvester: inventory, fetch, probe, journals, status.
 
-    harvester inventory --publisher elsevier --journal KEY --year 2003
-    harvester inventory --publisher elsevier --journal KEY --whole-journal
-    harvester fetch     --publisher elsevier --pii S0149-1970(02)00098-7
+    harvester inventory --publisher elsevier --journal KEY --year 2003      (ScienceDirect)
+    harvester inventory --publisher elsevier --source scopus --journal KEY --whole-journal
+    harvester fetch     --publisher elsevier --pii S0149-1970(02)00098-7    (XML + PDF)
+    harvester fetch     --publisher elsevier --journal KEY [--year Y] [--limit N]
     harvester fetch     --publisher elsevier --xml article.xml --pdf main.pdf
     harvester probe     --publisher elsevier [--quick]
     harvester journals  list | import-catalog --catalog FILE | enrich
@@ -41,29 +42,37 @@ def build_parser() -> argparse.ArgumentParser:
     target = inv.add_mutually_exclusive_group(required=True)
     target.add_argument("--journal", help="Journal key.")
     target.add_argument("--all-journals", action="store_true", help="Every journal of this publisher.")
+    inv.add_argument("--source", default=None,
+                     help="Inventory source; elsevier: sciencedirect (default) or scopus.")
     inv.add_argument("--priority", action="append", default=None, help="With --all-journals: only these priorities.")
     years = inv.add_mutually_exclusive_group(required=True)
     years.add_argument("--year", type=int, help="One publication year.")
-    years.add_argument("--start-year", type=int, help="First year of a range (end: --end-year or this year).")
+    years.add_argument("--start-year", type=int, help="First year of a range (end: --end-year or next year).")
     years.add_argument("--all-years", action="store_true", help="Each journal's start_year to --end-year, one query per year.")
-    years.add_argument("--whole-journal", action="store_true", help="The whole journal in one cursor-paged query.")
+    years.add_argument("--whole-journal", action="store_true", help="Scopus only: the whole journal in one query.")
     inv.add_argument("--end-year", type=int, default=None)
     inv.add_argument("--page-size", type=int, default=None, help="Records per page (default 200, the Scopus maximum).")
     inv.add_argument("--limit", type=int, default=0, help="Max records per shard; 0 means all.")
-    inv.add_argument("--view", default="STANDARD")
+    inv.add_argument("--view", default=None, help="API view (default: COMPLETE for ScienceDirect, STANDARD for Scopus).")
     inv.add_argument("--rerun-complete", action="store_true", help="--whole-journal: redo complete journals.")
     inv.add_argument("--dry-run", action="store_true", help="Print the planned queries; no API calls.")
 
-    fetch = with_publisher(sub.add_parser("fetch", help="Fetch (or register) one article's XML and classify it."))
-    ident = fetch.add_mutually_exclusive_group(required=True)
+    fetch = with_publisher(sub.add_parser(
+        "fetch", help="Fetch works' XML (any kind) and PDF; or register files already on disk."))
+    ident = fetch.add_mutually_exclusive_group()
     ident.add_argument("--doi")
     ident.add_argument("--pii")
     ident.add_argument("--eid")
     ident.add_argument("--xml", type=Path, help="Register an XML file already on disk instead of fetching.")
-    fetch.add_argument("--pdf", type=Path, default=None, help="PDF already on disk for the same work.")
+    fetch.add_argument("--pdf", type=Path, default=None, help="With --xml: the work's PDF, already on disk.")
+    fetch.add_argument("--journal", default=None,
+                       help="Without an identifier: fetch this journal's inventoried works. Else the journal key.")
+    fetch.add_argument("--year", type=int, default=None, help="Batch: only this publication year.")
+    fetch.add_argument("--limit", type=int, default=0, help="Batch: at most this many works.")
+    fetch.add_argument("--retry-failed", action="store_true", help="Batch: also retry works that failed.")
+    fetch.add_argument("--no-pdf", action="store_true", help="XML only (not the default: the PDF is always wanted).")
     fetch.add_argument("--view", default=None)
-    fetch.add_argument("--journal", default=None, help="Journal key, when the XML doesn't identify it.")
-    fetch.add_argument("--output", type=Path, default=None, help="Where to write the fetched XML.")
+    fetch.add_argument("--output", type=Path, default=None, help="Single work: directory for its files.")
 
     probe = with_publisher(sub.add_parser("probe", help="Check which publisher APIs the credentials can use."))
     probe.add_argument("--quick", action="store_true", help="One low-volume request instead of the full audit.")
@@ -104,10 +113,25 @@ def _select_journals(conn: Any, args: argparse.Namespace) -> List[Journal]:
     return selected
 
 
+def _source_kw(adapter: Any, args: argparse.Namespace) -> dict:
+    sources = getattr(adapter, "inventory_sources", ())
+    if not args.source:
+        if args.whole_journal and "scopus" in sources:
+            raise SystemExit("--whole-journal needs --source scopus (ScienceDirect inventories per year).")
+        return {}
+    if args.source not in sources:
+        raise SystemExit("Unknown --source %s for %s (known: %s)" % (args.source, args.publisher, ", ".join(sources)))
+    if args.whole_journal and args.source != "scopus":
+        raise SystemExit("--whole-journal needs --source scopus.")
+    return {"source": args.source}
+
+
 def _plan(journals: List[Journal], args: argparse.Namespace) -> List[tuple]:
     if args.whole_journal:
         return [(journal, None) for journal in journals]
-    end_year = args.end_year or datetime.now().year
+    # Default to next year: publishers list in-press articles under the coming year's
+    # issues (127 for Progress in Nuclear Energy in Dec 2026).
+    end_year = args.end_year or datetime.now().year + 1
     plan = []
     for journal in journals:
         if args.year:
@@ -133,14 +157,16 @@ def cmd_inventory(args: argparse.Namespace, source: ConfigSource, db_path: Path)
             for journal, year in plan:
                 print("%s %s | %s | %s" % (
                     journal.key, year if year is not None else "all", journal.title,
-                    adapter_cls.journal_query(journal, year),
+                    adapter_cls.journal_query(journal, year, **_source_kw(adapter_cls, args)),
                 ))
             print("Planned shards: %s (minimum API requests: %s)" % (len(plan), len(plan)))
             return 0
 
         adapter = publishers.load(args.publisher, source)
         for journal, year in plan:
-            options = {"page_size": args.page_size or 200, "limit": args.limit, "view": args.view}
+            options = {"page_size": args.page_size or 200, "limit": args.limit, **_source_kw(adapter, args)}
+            if args.view:
+                options["view"] = args.view
             if year is None:
                 options["skip_complete"] = not args.rerun_complete
             result = adapter.inventory(conn, journal, year, **options)
@@ -161,27 +187,39 @@ def _print_quota(adapter: Any) -> None:
 
 
 def cmd_fetch(args: argparse.Namespace, source: ConfigSource, settings: HarvesterSettings, db_path: Path) -> int:
+    from harvester.publishers.elsevier import article_retrieval
+
+    identifier = {name: getattr(args, name) for name in ("doi", "pii", "eid") if getattr(args, name)}
+    if not identifier and not args.xml and not args.journal:
+        raise SystemExit("fetch needs --doi/--pii/--eid, --xml, or --journal for a batch.")
+
     with db.connect(db_path) as conn:
         _seed(conn, args.journals)
         if args.xml:
-            from harvester.publishers.elsevier import article_retrieval
-
-            result = article_retrieval.register_article_xml(
-                conn, staging.describe(args.xml), pdf_path=args.pdf, journal_key=args.journal
-            )
+            result = article_retrieval.register_local(conn, args.xml, args.pdf, journal_key=args.journal)
+        elif identifier:
+            adapter = publishers.load(args.publisher, source)
+            (value,) = identifier.values()
+            out_dir = args.output or settings.data_dir / args.publisher / "single" / article_retrieval.safe_name(value)
+            result = adapter.fetch(conn, identifier, out_dir, view=args.view, journal_key=args.journal,
+                                   with_pdf=not args.no_pdf)
+            print("Wrote files to %s" % out_dir)
+            _print_quota(adapter)
         else:
             adapter = publishers.load(args.publisher, source)
-            identifier = {name: getattr(args, name) for name in ("doi", "pii", "eid") if getattr(args, name)}
-            (value,) = identifier.values()
-            from harvester.publishers.elsevier.article_retrieval import safe_name
 
-            output = args.output or settings.data_dir / args.publisher / safe_name(value) / "article.xml"
-            result = adapter.fetch(conn, identifier, output, view=args.view, pdf_path=args.pdf, journal_key=args.journal)
-            print("Wrote article XML to %s" % output)
+            def progress(row: Any, outcome: str) -> None:
+                print("%s %s %s: %s" % (row["journal_key"], row["publication_year"], row["work_key"], outcome))
+
+            counts = adapter.fetch_batch(conn, settings.data_dir, journal_key=args.journal, year=args.year,
+                                         limit=args.limit, retry_failed=args.retry_failed,
+                                         with_pdf=not args.no_pdf, progress=progress)
+            print("Fetched: " + (", ".join("%s=%s" % item for item in sorted(counts.items())) or "nothing to do"))
             _print_quota(adapter)
-    print("%s | %s | xml=%s | pdf_required=%s | pdf=%s | sha256=%s | %s" % (
-        result["publisher_key"], result["work_key"], result["xml_kind"], result["pdf_required"],
-        result["pdf_status"], result["sha256"][:12], result["title"],
+            return 0 if "failed" not in counts else 1
+    print("%s | %s | xml=%s | pdf=%s | pdf_required=%s | xml_sha256=%s | pdf_sha256=%s | %s" % (
+        result["publisher_key"], result["work_key"], result["xml_kind"], result["pdf_status"],
+        result["pdf_required"], result["xml_sha256"][:12], result["pdf_sha256"][:12], result["title"],
     ))
     return 0
 
