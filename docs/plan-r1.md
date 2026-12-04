@@ -1,0 +1,253 @@
+# R1 · Harvester interface (copy)
+
+> Copied from Grimoire's v2 plan (`.claude/plans/v2-living-plan.md`, commit 2227d45), region R1. **The Grimoire plan is authoritative**: if this copy and it disagree, the Grimoire plan wins. Decisions cited as Dnn are in that plan's decision log; the ones Harvester depends on are summarised in this repo's CLAUDE.md.
+
+
+Harvester acquires literature from publishers and hands it to Grimoire through contract C1, the Payload API. This section defines C1, its conformance kit, and Harvester's own design as far as Grimoire depends on it. Harvester's code lives in its own repo (D33).
+
+### Boundary
+
+| Concern | Harvester | Grimoire |
+| --- | --- | --- |
+| Publisher credentials, TDM API clients, SFTP intake | owns | never sees |
+| Rate limits, retries against publishers, schedules | owns | — |
+| Inventory of what each publisher has, and its entitlement | owns | — |
+| Classifying fetched XML (structured / raw / partial / metadata-only) | owns | stores the result |
+| Grouping deliveries into payloads, writing manifests | owns | validates |
+| Temporary storage until acknowledged | owns | — |
+| Permanent storage, dedup, identification, parsing, OCR, embedding | — | owns |
+| Deciding whether a record is new, a duplicate or a new version | — | owns, and reports back |
+| Licence terms per source | records `license_id` | stores it with every file |
+
+Harvester never writes to Grimoire's database or file store, and Grimoire never calls publishers. On the NAS there is no Harvester. The local ingest paths (`grimoire ingest`, Zotero import, a future upload form) build the same manifest internally and go through the same code.
+
+### Harvester design
+
+Harvester is a plain, unattended server: a scheduler, publisher adapters, a staging store, a C1 client and a small file server (D34). It does no parsing.
+
+**Roles (D23).** One image runs in one of two roles; only the inner Harvester speaks C1.
+
+| Role | Where it runs | What it does |
+| --- | --- | --- |
+| `all` | beside Grimoire, in its own compose stack | runs publisher adapters, collects packages from edges, stages files, speaks C1 |
+| `edge` | standalone on a DMZ host | receives SFTP drops or runs a listener; checks each package is complete; holds it until the inner Harvester has it |
+
+**Edge to inner handoff.** The inner Harvester always fetches, by rsync over SSH from the edge. The edge only receives files from publishers and answers "what is ready?". `handoff.mode` sets how the inner side learns a package is ready:
+
+| `handoff.mode` | How the inner side learns a package is ready | Connections the firewall must allow |
+| --- | --- | --- |
+| `poll` (default) | asks the edge every `handoff.poll_interval` | inner → edge (SSH, HTTPS) |
+| `notify` | the edge sends a short "package ready" message; the inner side also polls on a long interval in case a message is lost | the same, plus one HTTPS endpoint edge → inner |
+
+After fetching, the inner side checks the hashes and marks the package received on the edge, which then deletes its copy. The edge never holds credentials for the inside network.
+
+**Database.** A separate Postgres database and role. A small site may host it on the same Postgres server, but it is never shared with Grimoire. Tables, mapped from the prototype:
+
+| Table | Holds | From the prototype |
+| --- | --- | --- |
+| `publishers`, `journals` | catalog: priority (P0–P2), ISSNs, start year, enabled flag, RAG-use note | same tables |
+| `works` | one row per publisher record: identifiers, CSL-JSON metadata, inventory status, entitlement status, XML kind | `articles`; Elsevier-only columns move to a `publisher_data` JSON column |
+| `objects` | staged files: sha256, role, media type, size, staging path | `article_assets` |
+| `requests` | every publisher call, with status and quota headers | `request_log` |
+| `inventory_shards` | resumable inventory progress per journal and year | same |
+| `deliveries` | C1 payloads sent: manifest, status, per-record outcomes from Grimoire | new |
+
+Staged files sit under `staging/<sha256[0:2]>/<sha256>`. A file is deleted only after Grimoire reports a terminal status for every delivery that references it.
+
+**Code layout, reorganising the prototype:**
+
+```
+harvester/
+  core/          config, rate limiter, retry, scheduler, staging, db, c1_client, file_server
+  publishers/
+    base.py      Publisher protocol: inventory(journal, year) · fetch(work) · probe()
+    elsevier/    client (elsapy), scopus_inventory, article_retrieval, xml_classify, probe
+  roles/edge/    SFTP intake, package check, "what is ready?" endpoint
+  cli.py         harvester inventory | fetch | deliver | probe --publisher <name> ...
+```
+
+Where the prototype's modules go:
+
+| Prototype module | Destination |
+| --- | --- |
+| `client.py` | rate limiter → `core/`; elsapy wrapper → `elsevier/` |
+| `harvest.py` (1,342 lines) | split into `cli.py`, `scopus_inventory` and `article_retrieval` |
+| `inventory.py` | schema → `core/db`, with `publisher_key` on every row; XML classification → `elsevier/xml_classify` |
+| `capabilities.py` | → `elsevier/probe`, behind a generic `harvester probe` command |
+| `epub_tei.py`, `tei_html.py`, bake-off outputs | **leave Harvester**: to the extraction service (D35) and Grimoire's parser test set |
+
+**Publisher adapters (D24).** Each publisher is a small class over the shared base. The base handles auth headers, rate limits, paging, retries and staging. Keys and tokens come from site config and never enter the repo.
+
+Elsevier comes first:
+
+- ScienceDirect and Scopus are one adapter, using the same API key and institutional token.
+- The May 2026 capability audit got HTTP 200 from every retrieval API (Scopus Search, Abstract, Serial Title, ScienceDirect Search, Article Metadata, Article Retrieval in XML, text, JSON, PDF and page PNG, Object Retrieval).
+- Hosting-permission and entitlement endpoints returned 403.
+
+Whether a config file alone can describe a publisher is decided once a second publisher exists.
+
+### Contract C1 · Payload API
+
+Harvester announces a payload. Grimoire pulls the files, verifies them and reports an outcome per record. Harvester deletes its copy only after a terminal status. Base path: `/api/ingest/v1`.
+
+| Method and path | Caller | Purpose | Success | Errors |
+| --- | --- | --- | --- | --- |
+| `POST /payloads` | Harvester | announce a payload with its manifest | `202` with `payload_id`, `status`, `status_url`; `200` if the same ID and an identical manifest were already sent | `400` malformed JSON, `422` schema-invalid, `409` same ID with a different manifest, `413` too large, `401` |
+| `GET /payloads/{payload_id}` | Harvester | status and per-record outcomes | `200` | `404` |
+| `GET /payloads?status=&since=&cursor=` | Harvester | list payloads for reconciliation | `200`, paged | `400` |
+| `POST /payloads/{payload_id}/retry` | Harvester or operator | re-fetch after Harvester fixed a file | `202` | `409` if already `stored` |
+
+**Payload status.** Two working states and three terminal states:
+
+| Status | Kind | Meaning |
+| --- | --- | --- |
+| `received` | working | manifest accepted, fetching not started |
+| `fetching` | working | files being fetched and verified |
+| `stored` | terminal | every record ended `created`, `merged`, `new_version` or `duplicate` |
+| `partially_stored` | terminal | at least one record `rejected`, at least one not |
+| `rejected` | terminal | every record `rejected`, or the manifest failed after acceptance |
+
+`POST /retry` moves `partially_stored` or `rejected` back to `fetching`, for the failed records only.
+
+**Status response:**
+
+```json
+{
+  "payload_id": "elsevier-tdm-2026-10-14-000123",
+  "status": "partially_stored",
+  "received_at": "2026-10-14T18:03:00Z",
+  "finished_at": "2026-10-14T18:05:41Z",
+  "records": [
+    {"record_id": "r1", "outcome": "created", "item_id": "0192f1c2-…"},
+    {"record_id": "r2", "outcome": "new_version", "item_id": "0192a7e0-…"},
+    {"record_id": "r3", "outcome": "duplicate", "item_id": "0191ff03-…"},
+    {"record_id": "r4", "outcome": "rejected", "error": {"code": "hash_mismatch", "message": "…"}}
+  ]
+}
+```
+
+**Record outcomes:**
+
+| Outcome | Meaning |
+| --- | --- |
+| `created` | new item |
+| `merged` | added to an existing item |
+| `new_version` | new file for an existing item, e.g. a correction |
+| `duplicate` | identical file already stored; nothing changed |
+| `rejected` | with an error code |
+
+These outcomes are the ledger for invariant 1 (D30).
+
+**Optional callback.** If the manifest carries `callback_url`, Grimoire POSTs `{payload_id, status, at}` there on every status change. Polling stays authoritative; a missed callback must never lose data.
+
+**Harvester's side of the contract.** Every file `uri` answers `HEAD` and `GET` with `Range` support, and stays available until the payload is terminal.
+
+### Manifest schema v1
+
+A manifest is one payload: a source, and up to 1,000 records. Each record has identifiers, publisher metadata in CSL-JSON, and one or more files.
+
+```json
+{
+  "manifest_version": 1,
+  "payload_id": "elsevier-tdm-2026-10-14-000123",
+  "created_at": "2026-10-14T18:02:11Z",
+  "source": {
+    "publisher": "Elsevier",
+    "channel": "tdm-api",
+    "license_id": "SITE-TDM-2025",
+    "harvester_version": "0.4.2"
+  },
+  "callback_url": "https://harvester.example.org/api/callbacks/grimoire",
+  "records": [
+    {
+      "record_id": "r1",
+      "kind": "work",
+      "identifiers": {"doi": "10.1016/j.anucene.2024.110123", "pii": "S0306454924001234", "issn": "0306-4549"},
+      "metadata": {"type": "article-journal", "title": "…", "author": [{"family": "…", "given": "…"}], "issued": {"date-parts": [[2024, 3]]}, "container-title": "Annals of Nuclear Energy", "volume": "198", "page": "110123"},
+      "xml_kind": "structured",
+      "files": [
+        {"role": "fulltext_pdf", "uri": "https://harvester.example.org/files/…/a.pdf", "sha256": "…", "size_bytes": 1843211, "media_type": "application/pdf"},
+        {"role": "fulltext_xml", "uri": "https://harvester.example.org/files/…/a.xml", "sha256": "…", "size_bytes": 402118, "media_type": "application/xml", "xml_profile": "elsevier-ja", "structured": true}
+      ]
+    }
+  ]
+}
+```
+
+| Field | Rule |
+| --- | --- |
+| `payload_id` | unique per Harvester, stable across retries; the idempotency key |
+| `source.channel` | `tdm-api`, `sftp`, `manual`, `local` (NAS ingest paths) |
+| `record.kind` | `work` (a paper, book, chapter or report), or a notice: `correction`, `retraction` or `withdrawal`, which points at an existing work by identifiers |
+| `identifiers` | at least one of `doi`, `pii`, `publisher_id`, `isbn`, `report_number`; DOI lowercased |
+| `metadata` | CSL-JSON; trusted above GROBID extraction, below manual edits |
+| `xml_kind` | Harvester's classification: `structured`, `raw`, `partial`, `metadata_only`; optional |
+| `files[].role` | `fulltext_pdf`, `fulltext_xml`, `fulltext_epub`, `page_images`, `supplement`, `metadata_xml` |
+| `files[].xml_profile` | `jats`, `elsevier-ja`, `springer-a++`, `other`; `structured: false` marks raw-body XML |
+| Limits | ≤ 1,000 records and ≤ 5 MB of manifest JSON per payload; no limit on file sizes |
+
+**Versions and corrections.** A record whose identifiers match an existing item, but whose file hash is new, becomes a new file version on that item (`new_version`). The old file stays stored and cited. A `retraction` notice flags the item, and retrieval results carry the flag.
+
+The Elsevier inventory already contains real test data:
+- 7,639 Erratum records, for `correction`.
+- 746 Retracted records, for `retraction`.
+
+### Transfer, integrity and errors
+
+Grimoire trusts nothing it has not hashed itself, and every step can be repeated without changing the outcome.
+
+- **Pull, not push.** Grimoire fetches each file from its `uri`. Fetches resume with `Range` and run with bounded concurrency (default 4 per payload).
+- **Integrity.** Grimoire checks `sha256` and `size_bytes` on every file. A mismatch rejects that record with `hash_mismatch`; the rest of the payload continues.
+- **Idempotency.** Re-sending a `payload_id` with an identical manifest returns the existing status. A file whose hash is already stored is linked, not re-downloaded.
+- **Atomicity per record.** A record is stored completely or not at all.
+- **Retries.** Grimoire retries transient fetch errors (timeouts, `5xx`) with backoff, up to 5 times. After that it rejects the record with `fetch_failed`.
+- **Auth.** Harvester calls Grimoire with a bearer token issued per Harvester instance. Grimoire fetches files with a token Harvester issues, or with short-lived signed URLs in the manifest.
+- **Versioning.** Within v1, changes are additive. Harvester must ignore unknown response fields, and Grimoire rejects unknown required fields with `422`.
+
+**Error codes (stable):** `manifest_invalid`, `payload_conflict`, `payload_too_large`, `unauthorized`, `hash_mismatch`, `size_mismatch`, `fetch_failed`, `unsupported_media_type`, `identifier_missing`, `notice_target_unknown`.
+
+### Conformance kit
+
+The kit lets Harvester be built and tested against the contract with no running Grimoire, and the other way round.
+
+| Piece | Path in the Grimoire repo | Used by |
+| --- | --- | --- |
+| OpenAPI spec | `contracts/payload/v1/openapi.yaml` | both |
+| Manifest JSON Schema | `contracts/payload/v1/manifest.schema.json` | Harvester validates before sending |
+| Fixtures (~12 payloads) | `contracts/payload/v1/fixtures/` | both (list below) |
+| Mock Grimoire | `grimoire contract mock payload --port 8099` | Harvester's CI: accepts payloads, fetches files, returns scripted outcomes |
+| Mock Harvester file server | `grimoire contract mock files --dir fixtures/` | Grimoire's CI |
+| Conformance suite | `pytest contracts/payload/v1/conformance/ --target <url>` | runs against either side's real implementation |
+| Package | `grimoire-contracts` (D33) | Harvester pins a version |
+
+The ~12 fixtures:
+- valid single-record and multi-record payloads;
+- XML + PDF;
+- raw-body XML;
+- a correction and a retraction;
+- a hash mismatch;
+- a duplicate;
+- an oversize payload;
+- an unknown field.
+
+The two prototype articles are the first real fixtures:
+- **Modern:** a 2025 Progress in Nuclear Energy article with structured XML, PDF, figures and a supplement.
+- **Old:** a 2003 article with raw XML, PDF and page slices.
+
+### Milestones and gates
+
+- [ ] **H0 · Port the prototype** `human`: Harvester repo created; `elsevier_access` moved into the layout above with no new features. `harvester inventory` runs for the three target journals (D45) and reproduces the prototype's counts for them. A Harvester test forbids importing Grimoire code. Secrets come only from config.
+- [ ] **H1 · Contract draft** `human`: OpenAPI, JSON Schema and fixtures reviewed by Rodrigo; frozen as `v1.0-draft`.
+- [ ] **H2 · Kit** `auto`: mock Grimoire, mock file server and conformance suite pass against each other in CI; `grimoire-contracts` published.
+- [ ] **H3 · Grimoire implementation** `auto`: `/api/ingest/v1` on Postgres (needs S1). Every fixture gives its expected outcome; re-sending every fixture changes nothing; the D30 ledger reconciles.
+- [ ] **H4 · Local sources** `auto`: `grimoire ingest` and the Zotero import go through the same manifest path; the v1 ingest tests still pass.
+- [ ] **H5 · Real Harvester** `site`: the three journals end to end at the institutional site; conformance suite green against the real Harvester; XML kind measured per journal and year; contract `v1.0` tagged.
+
+### Open questions
+
+- [ ] Does Harvester serve files over HTTPS, or does Grimoire read a shared directory for SFTP-delivered files?
+- [ ] Which XML profiles do later publishers deliver (JATS, Springer)?
+- [ ] How long must Harvester keep `rejected` payloads for inspection before deleting?
+- [ ] Does the site allow one HTTPS call from the DMZ host inward? If not, its edge stays on `poll`.
+- [ ] Which publisher is second, to test whether a config-only adapter is enough?
+

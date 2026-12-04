@@ -1,0 +1,114 @@
+# Harvester — working notes for Claude Code
+
+Harvester acquires scholarly literature from publishers and hands it to Grimoire through contract C1,
+the Payload API. It is a plain, unattended server: publisher adapters, an inventory, a scheduler, a
+staging store, a C1 client and a small file server. **It never parses, OCRs or embeds anything**;
+Grimoire and its extraction service do that.
+
+## Where the design lives
+
+- **Grimoire's v2 plan is authoritative**: `~/grimoire/.claude/plans/v2-living-plan.md`,
+  region R1 (and the decision log in its Overview). Read R1 before writing code.
+- `docs/plan-r1.md` is a copy of R1 for convenience. If the two disagree, the Grimoire plan wins.
+- Changes to C1 (the Payload API, manifest schema, fixtures) are made in the Grimoire repo, under
+  `contracts/payload/v1/`, never here. Harvester consumes them as the `grimoire-contracts` package
+  once it exists (milestone H2). Until then, code against the manifest example and field rules in R1.
+
+## Decisions Harvester depends on (summary; see the Grimoire plan for the full rows)
+
+- **D33**: Harvester lives in this repo. `contracts/` stays in Grimoire's repo.
+- **D34**: Harvester has its own Postgres database (never shared with Grimoire) and a
+  content-addressed staging store. Its one content judgement is classifying fetched XML as
+  `structured`, `raw`, `partial` or `metadata_only`, which decides whether the PDF is also fetched.
+- **D23**: one image, two roles: `all` (beside Grimoire) and `edge` (standalone in a DMZ). The inner
+  Harvester always fetches from the edge.
+- **D24**: each publisher is a small adapter over a shared base. Elsevier first. A config-only
+  generic adapter is decided after the second publisher.
+- **D4**: Harvester is transient storage. A staged file is deleted only after Grimoire reports a
+  terminal status for every delivery that references it.
+- **D37**: publisher content stays inside the institution's network. Nothing harvested goes to a
+  personal machine or a public place, including this repo.
+- **D38**: TDM rights are settled with the publishers (the institutional token has data-mining
+  authority). Don't re-litigate them; respect the rate limits.
+- **D45**: first targets are Progress in Nuclear Energy (6,330 articles), Annals of Nuclear Energy
+  (12,686) and Nuclear Engineering and Design (17,854).
+
+## Current milestone: H0 · Port the prototype (gate: `human`)
+
+`prototype/elsevier_access/` is the May 2026 prototype, imported unchanged. H0 moves it into the
+target layout **with no new features**:
+
+```
+harvester/
+  core/          config, rate limiter, retry, scheduler, staging, db, c1_client, file_server
+  publishers/
+    base.py      Publisher protocol: inventory(journal, year) · fetch(work) · probe()
+    elsevier/    client (elsapy), scopus_inventory, article_retrieval, xml_classify, probe
+  roles/edge/    SFTP intake, package check, "what is ready?" endpoint
+  cli.py         harvester inventory | fetch | deliver | probe --publisher <name> ...
+```
+
+Module mapping (from R1):
+
+| Prototype module | Destination |
+| --- | --- |
+| `client.py` | rate limiter → `core/`; elsapy wrapper → `publishers/elsevier/` |
+| `harvest.py` (1,342 lines) | split into `cli.py`, `scopus_inventory`, `article_retrieval` |
+| `inventory.py` | schema → `core/db`, with `publisher_key` on every row; XML classification → `publishers/elsevier/xml_classify` |
+| `capabilities.py` | → `publishers/elsevier/probe`, behind a generic `harvester probe` |
+| `epub_tei.py`, `tei_html.py` | **leave Harvester** (parsing). Don't port them; leave them in `prototype/` and note them for Grimoire's extraction service |
+
+H0 is done when all of these hold (write them as tests first):
+
+1. `harvester inventory --publisher elsevier --journal <key> --year <y>` runs for the three target
+   journals and reproduces the prototype's article counts for them (compare against the prototype
+   inventory, below).
+2. A test fails if any module imports `grimoire`.
+3. Secrets come only from config or the environment. A test checks that no config file in the repo
+   contains a non-placeholder key or token.
+4. `core/`, `publishers/base.py` and `publishers/elsevier/` exist per the layout, and the prototype's
+   behaviour is unchanged (same API calls, same rate limit, same DB rows modulo the new column).
+5. `prototype/` is deleted at the end of H0, except `epub_tei.py` and `tei_html.py`, which move to
+   `attic/` with a note pointing at Grimoire's extraction service (D35).
+
+**Database during H0:** D34 says Postgres, but H0 adds no features, so keep SQLite behind `core/db`
+for now and make the schema Postgres-compatible. The switch to Postgres is its own change after H0,
+approved by Rodrigo. Ask before changing the data model (same rule as Grimoire).
+
+**Not in H0:** the C1 client, the file server, the scheduler, the edge role, Postgres, a second
+publisher. Those are H1 and later.
+
+## Real data on this machine (not in the repo)
+
+- Prototype inventory (6 GB SQLite, ~1.38M Elsevier articles across 72 journals, read-only):
+  `~/imports/elsevier_access_zip/extracted/elsevier_access/data/inventory/articles.sqlite`.
+  Open it with `?mode=ro`. Also there: `data/inventory/audits/` (capability audit, extraction
+  bake-off) and two downloaded articles under `data/elsevier/`.
+- Credentials: the prototype's `.env` in the same folder holds the Elsevier API key and the
+  institutional token. Read it to check which keys are set; never print values, never commit them,
+  never send them anywhere but Elsevier's API.
+- `/home` has only a few GB free. Don't copy the inventory; read it in place.
+
+## Rules
+
+1. Read R1 in the Grimoire plan before writing code.
+2. Oracle checks first: write the H0 acceptance tests before porting.
+3. Bias toward deletion; no speculative modules. No features beyond the current milestone.
+4. Ask Rodrigo before changing the data model.
+5. Site names, hostnames and personal details stay out of tracked files: this repo is public
+   (or will be). Use generic wording, as the prototype import did.
+6. Commit as `deOliveira-R <deOliveira-R@users.noreply.github.com>` (set in this repo's git config).
+
+## Working with the Grimoire session
+
+A Claude Code session usually runs in `~/grimoire` at the same time. Use `ListAgents` to
+find it and `SendMessage` to ask it something, e.g. about C1, the manifest, or a plan decision.
+Contract changes are proposed to that session, and land in the Grimoire repo.
+
+## Run
+
+```bash
+python3.12 -m venv .venv && . .venv/bin/activate
+pip install -r prototype/requirements.txt    # until H0 writes pyproject.toml
+pytest
+```
