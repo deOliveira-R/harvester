@@ -70,12 +70,21 @@ def test_inventory_dry_run(tmp_path, capsys):
     assert run(tmp_path, "inventory", "--publisher", "elsevier", "--journal",
                "progress-in-nuclear-energy", "--year", "2003", "--dry-run") == 0
     out = capsys.readouterr().out
-    assert "SOURCE-ID(13182) AND PUBYEAR IS 2003" in out and "Planned shards: 1" in out
+    assert "issn(01491970) AND pub-date IS 2003" in out and "Planned shards: 1" in out
+    run(tmp_path, "inventory", "--publisher", "elsevier", "--source", "scopus", "--journal",
+        "progress-in-nuclear-energy", "--year", "2003", "--dry-run")
+    assert "SOURCE-ID(13182) AND PUBYEAR IS 2003" in capsys.readouterr().out
+
+
+def test_whole_journal_needs_scopus(tmp_path):
+    with pytest.raises(SystemExit, match="--source scopus"):
+        run(tmp_path, "inventory", "--publisher", "elsevier", "--journal", "progress-in-nuclear-energy",
+            "--whole-journal", "--dry-run")
 
 
 def test_whole_journal_dry_run(tmp_path, capsys):
-    run(tmp_path, "inventory", "--publisher", "elsevier", "--all-journals", "--priority", "P0",
-        "--whole-journal", "--dry-run")
+    run(tmp_path, "inventory", "--publisher", "elsevier", "--source", "scopus", "--all-journals",
+        "--priority", "P0", "--whole-journal", "--dry-run")
     out = capsys.readouterr().out
     assert "Planned shards: 3" in out and "SOURCE-ID(17882)" in out
 
@@ -96,6 +105,11 @@ def test_import_catalog(tmp_path, capsys):
         assert ane.priority == "P1" and ane.mission_tags == ("neutronics", "codes")
         assert ane.publisher_data["scopus_source_id"] == "29363"  # seed data kept
         assert db.load_journals_from_database(conn, "elsevier", journal_key="some-other-journal")
+
+
+def test_fetch_needs_a_target(tmp_path):
+    with pytest.raises(SystemExit, match="fetch needs"):
+        run(tmp_path, "fetch", "--publisher", "elsevier")
 
 
 def test_status_config_without_credentials(tmp_path, capsys, monkeypatch):

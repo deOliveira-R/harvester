@@ -486,11 +486,27 @@ _WORK_FIELDS = (
 )
 
 
+def _scalar(value: Any) -> Any:
+    """Column values must be scalars; anything structured is stored as JSON text."""
+    if value is None or isinstance(value, (str, int, float)):
+        return value
+    return json.dumps(value, sort_keys=True)
+
+
 def upsert_work(conn: sqlite3.Connection, work: Dict[str, Any]) -> None:
-    """Insert or refresh a work's inventory fields; download/XML status is kept."""
+    """Insert or refresh a work's inventory fields; download/XML status is kept.
+
+    publisher_data merges with what is stored, so a work seen by two sources (e.g.
+    Scopus and ScienceDirect) keeps both sources' fields.
+    """
     now = utc_now()
-    params = {name: work.get(name) for name in _WORK_FIELDS}
-    params["publisher_data"] = json.dumps(work.get("publisher_data") or {}, sort_keys=True)
+    params = {name: _scalar(work.get(name)) for name in _WORK_FIELDS}
+    row = conn.execute(
+        "SELECT publisher_data FROM works WHERE publisher_key = ? AND work_key = ?",
+        (work["publisher_key"], work["work_key"]),
+    ).fetchone()
+    stored = _json_dict(row["publisher_data"]) if row else {}
+    params["publisher_data"] = json.dumps(_merge_data(stored, work.get("publisher_data") or {}), sort_keys=True)
     params["now"] = now
     updates = ",\n            ".join(
         "%s = excluded.%s" % (name, name)
@@ -537,43 +553,44 @@ def find_work_key(
     return None
 
 
-def record_xml(
+XML_KINDS = ("structured", "raw", "partial", "metadata_only", "none")
+
+
+def record_download(
     conn: sqlite3.Connection,
     publisher_key: str,
     work_key: str,
-    classification: Dict[str, Any],
+    classification: Optional[Dict[str, Any]],
     pdf_present: bool,
+    xml_view: Optional[str] = None,
+    error: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Store an XML classification on a work and derive what the PDF must do.
+    """Record what a fetch got for a work: its XML kind and whether the PDF is here.
 
-    Raw XML makes the PDF required: it becomes the source for later OCR repair.
+    classification is the XML classifier's result, or None when the publisher had
+    no XML (xml_kind 'none'). The PDF is always wanted: it is the only source when
+    the XML is not structured, and the OCR reference when it is. pdf_required marks
+    the works whose text depends on the PDF (anything but structured XML).
     """
-    xml_kind = classification["xml_kind"]
-    pdf_required = 1 if xml_kind == "raw" else 0
-    if pdf_present:
-        pdf_status = "downloaded"
-    elif pdf_required:
-        pdf_status = "pending"
+    xml_kind = classification["xml_kind"] if classification else "none"
+    pdf_required = 0 if xml_kind == "structured" else 1
+    pdf_status = "downloaded" if pdf_present else "pending"
+    if error:
+        download_status = "failed"
+    elif pdf_present:
+        download_status = "complete"
     else:
-        pdf_status = "not_required"
-
-    if xml_kind == "raw" and pdf_status != "downloaded":
         download_status = "needs_pdf"
-    elif xml_kind == "raw":
-        download_status = "raw_xml_pdf_ready"
-    elif xml_kind == "structured":
-        download_status = "structured_xml_ready"
-    else:
-        download_status = "xml_registered"
 
+    flags = classification or {}
     now = utc_now()
     conn.execute(
         """
         UPDATE works
         SET
-            xml_status = 'downloaded',
+            xml_status = ?,
             xml_kind = ?,
-            xml_view = COALESCE(xml_view, ''),
+            xml_view = COALESCE(?, xml_view, ''),
             xml_checked_at = ?,
             xml_has_body = ?,
             xml_has_tables = ?,
@@ -581,20 +598,45 @@ def record_xml(
             xml_has_equations = ?,
             pdf_required = ?,
             pdf_status = ?,
-            pdf_checked_at = CASE WHEN ? THEN ? ELSE pdf_checked_at END,
+            pdf_checked_at = ?,
             download_status = ?,
-            last_error = NULL
+            last_error = ?
         WHERE publisher_key = ? AND work_key = ?
         """,
         (
-            xml_kind, now,
-            classification["xml_has_body"], classification["xml_has_tables"],
-            classification["xml_has_figures"], classification["xml_has_equations"],
-            pdf_required, pdf_status, 1 if pdf_present else 0, now, download_status,
+            "downloaded" if classification else "not_available", xml_kind, xml_view, now,
+            flags.get("xml_has_body"), flags.get("xml_has_tables"),
+            flags.get("xml_has_figures"), flags.get("xml_has_equations"),
+            pdf_required, pdf_status, now, download_status, error,
             publisher_key, work_key,
         ),
     )
-    return {"pdf_required": pdf_required, "pdf_status": pdf_status, "download_status": download_status}
+    return {"xml_kind": xml_kind, "pdf_required": pdf_required, "pdf_status": pdf_status,
+            "download_status": download_status}
+
+
+def works_to_fetch(
+    conn: sqlite3.Connection,
+    publisher_key: str,
+    journal_key: Optional[str] = None,
+    year: Optional[int] = None,
+    limit: int = 0,
+    retry_failed: bool = False,
+) -> List[sqlite3.Row]:
+    """Inventoried works whose download is not complete, oldest year first."""
+    statuses = ["pending", "needs_pdf"] + (["failed"] if retry_failed else [])
+    clauses = ["publisher_key = ?", "download_status IN (%s)" % ",".join("?" * len(statuses))]
+    params: List[Any] = [publisher_key, *statuses]
+    if journal_key:
+        clauses.append("journal_key = ?")
+        params.append(journal_key)
+    if year is not None:
+        clauses.append("publication_year = ?")
+        params.append(year)
+    sql = "SELECT * FROM works WHERE %s ORDER BY publication_year, work_key" % " AND ".join(clauses)
+    if limit:
+        sql += " LIMIT %d" % limit
+    return conn.execute(sql, params).fetchall()
 
 
 def upsert_object(
