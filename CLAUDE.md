@@ -48,53 +48,34 @@ Grimoire and its extraction service do that.
 - **D45**: first targets are Progress in Nuclear Energy (6,330 articles), Annals of Nuclear Energy
   (12,686) and Nuclear Engineering and Design (17,854).
 
-## Current milestone: H0 · Port the prototype (gate: `human`)
+## Milestones
 
-`prototype/elsevier_access/` is the May 2026 prototype, imported unchanged. H0 moves it into the
-target layout **with no new features**:
+**H0 · Port the prototype: done** (closed by Rodrigo, 2026-12-04). The May 2026 `elsevier_access`
+prototype is ported into `core/` and `publishers/elsevier/`; its five acceptance criteria hold
+(live counts reproduce the prototype's, a test forbids importing `grimoire`, a secret scan covers
+the config files, the layout exists, `prototype/` is gone and the two parsers are in `attic/`).
+Since then: the ScienceDirect inventory and the PDF-plus-any-XML fetch (D49, D50), then Postgres and
+the shared pool (D51, D52), with the SQLite inventory migrated and removed.
 
 ```
 harvester/
-  core/          config, rate limiter, retry, scheduler, pool, db, c1_client, file_server
+  core/          config, http (rate limiter + retry), db (Postgres), pool, catalog
   publishers/
     base.py      Publisher protocol: inventory(journal, year) · fetch(work) · probe()
-    elsevier/    client (elsapy), scopus_inventory, article_retrieval, xml_classify, probe
-  roles/edge/    SFTP intake, package check, "what is ready?" endpoint
-  cli.py         harvester inventory | fetch | deliver | probe --publisher <name> ...
+    elsevier/    client, scopus_inventory, sciencedirect_inventory, article_retrieval, xml_classify, probe
+  cli.py         harvester inventory | fetch | probe | journals | status
+deploy/postgres/ enclave.sql (roles, schemas, pool.refs) · cluster.sh (a user-run cluster)
 ```
 
-Module mapping (from R1):
+The cluster runs as an ordinary user with `deploy/postgres/cluster.sh` (binaries from the
+`pgserver` wheel: this machine has no root and rootless containers don't work).
+`deploy/postgres/enclave.sql` moves to grimoire-contracts at H2. Ask before changing the data model
+(same rule as Grimoire).
 
-| Prototype module | Destination |
-| --- | --- |
-| `client.py` | rate limiter → `core/`; elsapy wrapper → `publishers/elsevier/` |
-| `harvest.py` (1,342 lines) | split into `cli.py`, `scopus_inventory`, `article_retrieval` |
-| `inventory.py` | schema → `core/db`, with `publisher_key` on every row; XML classification → `publishers/elsevier/xml_classify` |
-| `capabilities.py` | → `publishers/elsevier/probe`, behind a generic `harvester probe` |
-| `epub_tei.py`, `tei_html.py` | **leave Harvester** (parsing). Don't port them; leave them in `prototype/` and note them for Grimoire's extraction service |
-
-H0 is done when all of these hold (write them as tests first):
-
-1. `harvester inventory --publisher elsevier --journal <key> --year <y>` runs for the three target
-   journals and reproduces the prototype's article counts for them (compare against the prototype
-   inventory, below).
-2. A test fails if any module imports `grimoire`.
-3. Secrets come only from config or the environment. A test checks that no config file in the repo
-   contains a non-placeholder key or token.
-4. `core/`, `publishers/base.py` and `publishers/elsevier/` exist per the layout, and the prototype's
-   behaviour is unchanged (same API calls, same rate limit, same DB rows modulo the new column).
-5. `prototype/` is deleted at the end of H0, except `epub_tei.py` and `tei_html.py`, which move to
-   `attic/` with a note pointing at Grimoire's extraction service (D35).
-
-**Database and files (done after H0, approved by Rodrigo):** Postgres per D51, in the `harvester`
-schema of the enclave database; files in the shared pool per D52 (`core/pool.py`). The cluster is
-run as an ordinary user with `deploy/postgres/cluster.sh` (binaries from the `pgserver` wheel, since
-this machine has no root and rootless containers don't work). `deploy/postgres/enclave.sql` sets up
-roles, schemas and `pool.refs`, and moves to grimoire-contracts at H2. Ask before changing the data
-model (same rule as Grimoire).
-
-**Not in H0:** the C1 client, the file server, the scheduler, the edge role, a second
-publisher. Those are H1 and later.
+**Next: H1 · Contract draft** (gate: `human`). The C1 OpenAPI, manifest JSON Schema (with
+`pool://` file URIs, D53) and fixtures, written with the Grimoire session in Grimoire's repo
+under `contracts/payload/v1/`, and reviewed by Rodrigo. The `c1` views belong to the contract
+too. Not yet: the scheduler, the file server, the DMZ role, a second publisher.
 
 ## Real data on this machine (not in the repo)
 
@@ -112,7 +93,7 @@ publisher. Those are H1 and later.
 ## Rules
 
 1. Read R1 in the Grimoire plan before writing code.
-2. Oracle checks first: write the H0 acceptance tests before porting.
+2. Oracle checks first: write a milestone's acceptance tests before its code.
 3. Bias toward deletion; no speculative modules. No features beyond the current milestone.
 4. Ask Rodrigo before changing the data model.
 5. Site names, hostnames and personal details stay out of tracked files: this repo is public

@@ -12,14 +12,15 @@ Grimoire repo). The C1 schemas, fixtures and conformance suite come from Grimoir
 
 ## Status
 
-Milestone H0 (port the May 2026 Elsevier prototype, no new features) is in review. The layout:
+Milestone H0 (port the May 2026 Elsevier prototype) is done; the inventory runs on Postgres and files go to
+the enclave's shared pool. Next is H1, the C1 contract draft with Grimoire. The layout:
 
 ```
 harvester/
   core/          config, http (rate limiter + retry), db (Postgres), pool, catalog
   publishers/
     base.py      Publisher protocol: inventory(journal, year) · fetch(work) · probe()
-    elsevier/    client, scopus_inventory, article_retrieval, xml_classify, probe
+    elsevier/    client, scopus_inventory, sciencedirect_inventory, article_retrieval, xml_classify, probe
   cli.py
 deploy/postgres/ enclave.sql (roles, schemas, pool.refs) and cluster.sh (a user-run cluster)
 attic/           the prototype's EPUB/TEI parsers, bound for Grimoire's extraction service
