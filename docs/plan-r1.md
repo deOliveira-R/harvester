@@ -1,7 +1,6 @@
 # R1 · Harvester interface (copy)
 
-> Copied from Grimoire's v2 plan (`.claude/plans/v2-living-plan.md`, commit 864cf7f), region R1. **The Grimoire plan is authoritative**: if this copy and it disagree, the Grimoire plan wins. Decisions cited as Dnn are in that plan's decision log; the ones Harvester depends on are summarised in this repo's CLAUDE.md.
-
+> Copied from Grimoire's v2 plan (`.claude/plans/v2-living-plan.md`, commit 864cf7f plus the uncommitted H1 open question on reference resolution), region R1. **The Grimoire plan is authoritative**: if this copy and it disagree, the Grimoire plan wins. Decisions cited as Dnn are in that plan's decision log; the ones Harvester depends on are summarised in this repo's CLAUDE.md.
 
 Harvester acquires literature from publishers and hands it to Grimoire through contract C1, the Payload API. This section defines C1, its conformance kit, and Harvester's own design as far as Grimoire depends on it. Harvester's code lives in its own repo (D33).
 
@@ -253,4 +252,5 @@ The two prototype articles are the first real fixtures:
 - [ ] How long must Harvester keep `rejected` payloads for inspection before deleting?
 - [ ] Does the site allow one HTTPS call from the DMZ host inward? If not, its edge stays on `poll`.
 - [ ] Which publisher is second, to test whether a config-only adapter is enough?
+- [ ] How does Grimoire resolve references to works it hasn't received yet? Only ~9% of Elsevier XML references carry a DOI; the rest resolve by journal + volume + first page (88% of in-scope references in the E0 sample). Delivered works resolve against Grimoire's own items, whose CSL-JSON already has container-title, volume and page. Undelivered ones need either a C1 lookup endpoint over Harvester's inventory, or OpenAlex/Crossref. Decide in H1. (E0 reads Harvester's index directly, as a one-off.)
 
