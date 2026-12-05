@@ -67,9 +67,15 @@ def build_parser() -> argparse.ArgumentParser:
     fetch.add_argument("--pdf", type=Path, default=None, help="With --xml: the work's PDF, already on disk.")
     fetch.add_argument("--journal", default=None,
                        help="Without an identifier: fetch this journal's inventoried works. Else the journal key.")
+    fetch.add_argument("--all-journals", action="store_true", help="Batch: every inventoried journal of this publisher.")
     fetch.add_argument("--year", type=int, default=None, help="Batch: only this publication year.")
     fetch.add_argument("--limit", type=int, default=0, help="Batch: at most this many works.")
     fetch.add_argument("--retry-failed", action="store_true", help="Batch: also retry works that failed.")
+    fetch.add_argument("--newest-first", action="store_true", help="Batch: newest publication year first.")
+    fetch.add_argument("--types", default=None,
+                       help="Batch: only these work types, comma-separated (Elsevier: fla,rev,sco = research).")
+    fetch.add_argument("--min-free-gb", type=float, default=0,
+                       help="Batch: stop when the data volume has less than this many GB free.")
     fetch.add_argument("--no-pdf", action="store_true", help="XML only (not the default: the PDF is always wanted).")
     fetch.add_argument("--view", default=None)
     fetch.add_argument("--output", type=Path, default=None, help="Single work: directory for its files.")
@@ -190,8 +196,8 @@ def cmd_fetch(args: argparse.Namespace, source: ConfigSource, settings: Harveste
     from harvester.publishers.elsevier import article_retrieval
 
     identifier = {name: getattr(args, name) for name in ("doi", "pii", "eid") if getattr(args, name)}
-    if not identifier and not args.xml and not args.journal:
-        raise SystemExit("fetch needs --doi/--pii/--eid, --xml, or --journal for a batch.")
+    if not identifier and not args.xml and not args.journal and not args.all_journals:
+        raise SystemExit("fetch needs --doi/--pii/--eid, --xml, or --journal/--all-journals for a batch.")
 
     with db.connect(db_path) as conn:
         _seed(conn, args.journals)
@@ -208,12 +214,27 @@ def cmd_fetch(args: argparse.Namespace, source: ConfigSource, settings: Harveste
         else:
             adapter = publishers.load(args.publisher, source)
 
+            tally = {"n": 0}
+
             def progress(row: Any, outcome: str) -> None:
-                print("%s %s %s: %s" % (row["journal_key"], row["publication_year"], row["work_key"], outcome))
+                tally["n"] += 1
+                tally[outcome] = tally.get(outcome, 0) + 1
+                if outcome == "failed" or args.limit and args.limit <= 20:
+                    print("%s %s %s: %s" % (row["journal_key"], row["publication_year"], row["work_key"], outcome), flush=True)
+                if tally["n"] % 100 == 0:
+                    import shutil
+                    free = shutil.disk_usage(settings.data_dir).free / 1e9
+                    print("%d done, at %s %s | %s | %.1f GB free" % (
+                        tally["n"], row["journal_key"], row["publication_year"],
+                        ", ".join("%s=%s" % kv for kv in sorted(tally.items()) if kv[0] != "n"), free), flush=True)
 
             counts = adapter.fetch_batch(conn, settings.data_dir, journal_key=args.journal, year=args.year,
                                          limit=args.limit, retry_failed=args.retry_failed,
-                                         with_pdf=not args.no_pdf, progress=progress)
+                                         with_pdf=not args.no_pdf, newest_first=args.newest_first,
+                                         work_types=args.types.split(",") if args.types else None,
+                                         min_free_bytes=int(args.min_free_gb * 1e9), progress=progress)
+            if counts.pop("stopped_disk", None):
+                print("Stopped: less than %s GB free on the data volume." % args.min_free_gb)
             print("Fetched: " + (", ".join("%s=%s" % item for item in sorted(counts.items())) or "nothing to do"))
             _print_quota(adapter)
             return 0 if "failed" not in counts else 1

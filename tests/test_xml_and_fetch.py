@@ -151,3 +151,28 @@ def test_batch_records_failures_and_continues(conn, pne, tmp_path):
     assert {r[0] for r in conn.execute("SELECT download_status FROM works")} == {"failed"}
     assert ar.fetch_batch(client, conn, tmp_path / "data") == {}
     assert ar.fetch_batch(client, conn, tmp_path / "data", retry_failed=True) == {"failed": 2}
+
+
+def test_batch_newest_first_and_types(conn, pne, tmp_path):
+    entries = [scopus_entry(1, year=1990), scopus_entry(2, year=2020), scopus_entry(3, year=2005)]
+    entries[2]["subtypeDescription"] = "Editorial"
+    for e in entries:
+        si.inventory_year(FakeScopus([e]), conn, pne, int(e["prism:coverDate"][:4]))
+    rows = db.works_to_fetch(conn, "elsevier", newest_first=True)
+    assert [r["publication_year"] for r in rows] == [2020, 2005, 1990]
+    rows = db.works_to_fetch(conn, "elsevier", newest_first=True, work_types=["Article"])
+    assert [r["publication_year"] for r in rows] == [2020, 1990]
+
+
+def test_batch_stops_at_disk_reserve(conn, pne, tmp_path, monkeypatch):
+    import shutil
+    si.inventory_year(FakeScopus([scopus_entry(n) for n in range(3)]), conn, pne, 2003)
+    client = FakeElsevier(xml=_xml_bytes(tmp_path, RAW))
+    free = iter([10**12, 10**12, 1])  # plenty, plenty, then almost full
+
+    class Usage:
+        def __init__(self, f):
+            self.free = f
+    monkeypatch.setattr(shutil, "disk_usage", lambda path: Usage(next(free)))
+    counts = ar.fetch_batch(client, conn, tmp_path / "data", min_free_bytes=5 * 10**9)
+    assert counts == {"raw+pdf": 2, "stopped_disk": 1}

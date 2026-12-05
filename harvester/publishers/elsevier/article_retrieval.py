@@ -14,7 +14,7 @@ Every file goes through harvester.core.staging and gets a sha256.
 
 import re
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 from urllib.parse import quote, urlencode
 
 import requests
@@ -254,11 +254,27 @@ def fetch_batch(
     limit: int = 0,
     retry_failed: bool = False,
     with_pdf: bool = True,
+    newest_first: bool = False,
+    work_types: Optional[List[str]] = None,
+    min_free_bytes: int = 0,
     progress=None,
 ) -> Dict[str, int]:
-    """Fetch every inventoried work whose download is not complete."""
+    """Fetch every inventoried work whose download is not complete.
+
+    Stops before a work (and returns counts["stopped_disk"] = 1) when the data
+    volume has less than min_free_bytes free, so a large fetch fills the disk up
+    to a reserve and can be resumed later.
+    """
+    import shutil
+
     counts: Dict[str, int] = {}
-    for row in db.works_to_fetch(conn, PUBLISHER, journal_key, year, limit, retry_failed):
+    rows = db.works_to_fetch(conn, PUBLISHER, journal_key, year, limit, retry_failed, newest_first, work_types)
+    for row in rows:
+        if min_free_bytes:
+            data_dir.mkdir(parents=True, exist_ok=True)
+            if shutil.disk_usage(data_dir).free < min_free_bytes:
+                counts["stopped_disk"] = 1
+                break
         data = db._json_dict(row["publisher_data"])
         out_dir = data_dir / PUBLISHER / row["journal_key"] / str(row["publication_year"] or "unknown") / safe_name(row["work_key"])
         try:

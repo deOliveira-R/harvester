@@ -622,18 +622,25 @@ def works_to_fetch(
     year: Optional[int] = None,
     limit: int = 0,
     retry_failed: bool = False,
+    newest_first: bool = False,
+    work_types: Optional[Iterable[str]] = None,
 ) -> List[sqlite3.Row]:
-    """Inventoried works whose download is not complete, oldest year first."""
+    """Inventoried works whose download is not complete, oldest year first by default."""
     statuses = ["pending", "needs_pdf"] + (["failed"] if retry_failed else [])
     clauses = ["publisher_key = ?", "download_status IN (%s)" % ",".join("?" * len(statuses))]
     params: List[Any] = [publisher_key, *statuses]
+    types = [t for t in (work_types or []) if t]
+    if types:
+        clauses.append("work_type IN (%s)" % ",".join("?" * len(types)))
+        params.extend(types)
     if journal_key:
         clauses.append("journal_key = ?")
         params.append(journal_key)
     if year is not None:
         clauses.append("publication_year = ?")
         params.append(year)
-    sql = "SELECT * FROM works WHERE %s ORDER BY publication_year, work_key" % " AND ".join(clauses)
+    order = "publication_year DESC, work_key" if newest_first else "publication_year, work_key"
+    sql = "SELECT * FROM works WHERE %s ORDER BY %s" % (" AND ".join(clauses), order)
     if limit:
         sql += " LIMIT %d" % limit
     return conn.execute(sql, params).fetchall()
