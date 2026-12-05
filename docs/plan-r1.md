@@ -1,6 +1,6 @@
 # R1 · Harvester interface (copy)
 
-> Copied from Grimoire's v2 plan (`.claude/plans/v2-living-plan.md`, commit 864cf7f plus the uncommitted H1 open question on reference resolution), region R1. **The Grimoire plan is authoritative**: if this copy and it disagree, the Grimoire plan wins. Decisions cited as Dnn are in that plan's decision log; the ones Harvester depends on are summarised in this repo's CLAUDE.md.
+> Copied from Grimoire's v2 plan (`.claude/plans/v2-living-plan.md`, commit 08b5c6d), region R1. The proposed shared-pool deployment (D51–D54, awaiting approval) is in that plan's decision log, not in R1 yet. **The Grimoire plan is authoritative**: if this copy and it disagree, the Grimoire plan wins. Decisions cited as Dnn are in that plan's decision log; the ones Harvester depends on are summarised in this repo's CLAUDE.md.
 
 Harvester acquires literature from publishers and hands it to Grimoire through contract C1, the Payload API. This section defines C1, its conformance kit, and Harvester's own design as far as Grimoire depends on it. Harvester's code lives in its own repo (D33).
 
