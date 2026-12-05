@@ -283,8 +283,38 @@ def connect(dsn: str, read_only: bool = False) -> Iterator[Connection]:
         conn.close()
 
 
+# Contract C1's views (D51): Grimoire's only read path into Harvester's data. Each is
+# versioned in its name; a published version's columns never change meaning, and a
+# breaking change is a new version beside the old one. Draft until H1 freezes them.
+C1_VIEWS = """
+CREATE OR REPLACE VIEW c1.works_v1 AS
+SELECT
+    w.work_key,
+    w.publisher_key,
+    w.journal_key,
+    NULLIF(lower(w.doi), '') AS doi,
+    NULLIF(w.publisher_id, '') AS publisher_id,
+    w.title,
+    w.publication_year,
+    NULLIF(w.volume, '') AS volume,
+    NULLIF(w.issue, '') AS issue,
+    substring(w.page_range FROM '^([0-9]+)') AS first_page,
+    NULLIF(w.publisher_data::jsonb ->> 'sd_article_number', '') AS article_number,
+    NULLIF(w.work_type, '') AS work_type,
+    w.xml_kind,
+    xml.sha256 AS fulltext_xml_sha256,
+    pdf.sha256 AS fulltext_pdf_sha256
+FROM harvester.works w
+LEFT JOIN harvester.objects xml
+    ON xml.publisher_key = w.publisher_key AND xml.work_key = w.work_key AND xml.role = 'fulltext_xml'
+LEFT JOIN harvester.objects pdf
+    ON pdf.publisher_key = w.publisher_key AND pdf.work_key = w.work_key AND pdf.role = 'fulltext_pdf';
+"""
+
+
 def initialize(conn: Connection) -> None:
     conn.execute(SCHEMA)
+    conn.execute(C1_VIEWS)
 
 
 # --- catalog ---------------------------------------------------------------

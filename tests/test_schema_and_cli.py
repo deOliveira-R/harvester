@@ -158,3 +158,32 @@ def test_status_where_finds_a_works_pool_files(run, tmp_path, dsn, capsys):
                      "status", "where", "S0149-1970(02)00098-7"]) == 0
     out = capsys.readouterr().out
     assert "S0149197002000987" in out and str(pool.path_for(tmp_path / "pool", result["xml_sha256"])) in out
+
+
+def test_c1_works_v1_is_grimoires_read_path(conn, pne, enclave, tmp_path):
+    """D51: Grimoire reads Harvester data through c1 views only. works_v1 has the
+    columns reference resolution needs (by DOI, or journal + volume + first page)."""
+    from harvester.publishers.elsevier import article_retrieval as ar
+    from harvester.publishers.elsevier import sciencedirect_inventory as sd
+    from harvester.publishers.elsevier import scopus_inventory as si
+
+    from .conftest import FakeScopus, _admin, scopus_entry
+    entry = scopus_entry(3)
+    entry["prism:doi"] = "10.1016/Synthetic.3"
+    entry["prism:pageRange"] = "112-120"
+    si.inventory_year(FakeScopus([entry]), conn, pne, 2003)
+    conn.execute("UPDATE works SET publisher_data = ? WHERE work_key = ?",
+                 ('{"sd_article_number": "104512"}', entry["pii"]))
+    from .test_xml_and_fetch import PDF, FakeElsevier
+    ar.fetch_work(FakeElsevier(xml=None, pdf=PDF), conn, tmp_path / "pool", pii=entry["pii"])
+    conn.commit()
+    with _admin(enclave) as admin:
+        admin.execute("SET ROLE grimoire")
+        row = admin.execute(
+            "SELECT work_key, doi, publisher_id, volume, first_page, article_number, xml_kind, "
+            "fulltext_xml_sha256, fulltext_pdf_sha256 FROM c1.works_v1").fetchone()
+        assert row[:8] == (entry["pii"], "10.1016/synthetic.3", entry["pii"], "42", "112", "104512", "none", None)
+        assert len(row[8]) == 64
+        import psycopg
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            admin.execute("SELECT 1 FROM harvester.works")
