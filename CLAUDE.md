@@ -138,3 +138,7 @@ harvester status where <pii>                  # a work's files in the pool
 ```
 
 A running batch fetch stops cleanly between works when its `--stop-file` appears.
+
+**Host dependencies:** `deploy/machine-requirements.md` lists everything Harvester needs from the
+machine beyond the virtualenv (Postgres, services, accounts, disk). Add to it whenever a new host
+need appears; Rodrigo will hand it to IT for a formal install once the setup is stable.
