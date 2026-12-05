@@ -23,9 +23,18 @@ without IT's help, **planned** = needed by a later milestone.
 | --- | --- | --- | --- | --- |
 | Start on boot | the database, then the scheduler, must come back after a reboot | planned | manual: `deploy/postgres/cluster.sh start <dir>` | system services, or `loginctl enable-linger` for the service user so user units start at boot |
 | Service accounts | D52: separate `harvester` and `grimoire` users sharing one group for the pool | planned | both run as one personal account | two system users and a shared group; pool directories setgid 2775 |
-| Publisher volume | the pool, the database and Harvester's data (D37: stays inside) | in use | 100 GB, writable by ACL for the personal account | ~200 GB (requested), owned by the shared group; back-up policy for `postgres/` and `pool/` |
+| Publisher volume | the pool, the database and Harvester's data (D37: stays inside) | in use | 100 GB, writable by ACL for the personal account | ≥250 GB, owned by the shared group; back-up policy for `postgres/` and `pool/`. Sizing below |
 | Outbound HTTPS to the publisher APIs | inventory and fetch | in use | works | keep it allowed |
 | Rootless containers (user namespaces) | only if we ever run the compose stack here | not needed now | disabled (`max_user_namespaces = 0`) | nothing yet; the native install above replaces it |
+
+## Sizing the publisher volume
+
+Measured on 2026-12-04 (6,393 works fetched, XML + PDF): average size per work by decade of
+publication was 1.0–1.4 MB before 2010, 2.5 MB in the 2010s and 9.4 MB in the 2020s.
+For the three D45 journals' research works (36,940), that projects to about **160 GB** of
+files. Add 15 GB for Grimoire's working space, ~1 GB for the database, and room for
+more journals: 250 GB is the minimum, 300 GB leaves room to grow. Each further
+journal costs roughly its works × these per-decade sizes.
 
 ## Not needed
 
