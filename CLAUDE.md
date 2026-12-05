@@ -38,6 +38,9 @@ Grimoire and its extraction service do that.
   personal machine or a public place, including this repo.
 - **D38**: TDM rights are settled with the publishers (the institutional token has data-mining
   authority). Don't re-litigate them; respect the rate limits.
+- **D56**: a licence is metadata, never a gate. The site's research library agrees TDM terms;
+  Harvester never refuses to fetch or deliver because a licence is missing or unknown, and gives
+  no legal advice. `source.license_id` is sent when known and omitted otherwise.
 - **D48**: the Elsevier adapter uses plain `requests`; elsapy is dropped.
 - **D49**: the Elsevier inventory comes from ScienceDirect's Article Metadata API, per journal
   and year. Scopus supplies catalog data and citation counts. Works are keyed by the
