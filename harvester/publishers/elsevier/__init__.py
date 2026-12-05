@@ -41,11 +41,11 @@ class Elsevier:
             return scopus_inventory.inventory_journal(self.client, conn, journal, **options)
         return scopus_inventory.inventory_year(self.client, conn, journal, year, **options)
 
-    def fetch(self, conn: Any, identifier: Dict[str, str], output: Path, **options: Any) -> Dict[str, Any]:
-        return article_retrieval.fetch_work(self.client, conn, output, **identifier, **options)
+    def fetch(self, conn: Any, identifier: Dict[str, str], pool_root: Path, **options: Any) -> Dict[str, Any]:
+        return article_retrieval.fetch_work(self.client, conn, pool_root, **identifier, **options)
 
-    def fetch_batch(self, conn: Any, data_dir: Path, **options: Any) -> Dict[str, int]:
-        return article_retrieval.fetch_batch(self.client, conn, data_dir, **options)
+    def fetch_batch(self, conn: Any, pool_root: Path, **options: Any) -> Dict[str, int]:
+        return article_retrieval.fetch_batch(self.client, conn, pool_root, **options)
 
     def probe(self) -> Dict[str, Any]:
         return probe.run_capability_audit(self.settings)

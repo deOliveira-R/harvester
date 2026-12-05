@@ -7,8 +7,7 @@ adding it). Needs Elsevier credentials and HARVESTER_PROTOTYPE_DB. Run with:
 
     HARVESTER_PROTOTYPE_DB=.../articles.sqlite pytest -m live -s
 
-The inventory is written to data/inventory/h0-live.sqlite (git-ignored) so it can
-be inspected afterwards; re-running refreshes it.
+The inventory is written to the session's throwaway enclave cluster (conftest).
 """
 
 import os
@@ -40,11 +39,11 @@ def prototype_db():
 
 
 @pytest.fixture(scope="module")
-def harvested():
-    out = REPO / "data" / "inventory" / "h0-live.sqlite"
+def harvested(enclave):
+    out = "host=%s dbname=%s user=harvester" % (enclave["host"], enclave["dbname"])
     for journal in JOURNALS:
         code = cli.main([
-            "--db", str(out), "--journals", str(REPO / "config" / "journals.json"),
+            "--db", out, "--journals", str(REPO / "config" / "journals.json"),
             "inventory", "--publisher", "elsevier", "--source", "scopus", "--journal", journal,
             "--all-years", "--end-year", str(REPORT_YEAR), "--page-size", "200",
         ])

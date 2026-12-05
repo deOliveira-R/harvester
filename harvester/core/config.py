@@ -85,17 +85,18 @@ class ConfigSource:
 
 @dataclass(frozen=True)
 class HarvesterSettings:
+    """Where Harvester keeps things: the enclave database (a libpq conninfo string,
+    D51), the shared pool (D52), and a data directory for logs and reports."""
+
     data_dir: Path
-    db_path: Path
+    database: str
+    pool_root: Path
 
     @classmethod
     def load(cls, source: ConfigSource) -> "HarvesterSettings":
         data_dir = Path(source.get("HARVESTER_DATA_DIR", "data_dir", default="data"))
-        db_path = Path(
-            source.get(
-                "HARVESTER_DB",
-                "db_path",
-                default=data_dir / "inventory" / "harvester.sqlite",
-            )
+        return cls(
+            data_dir=data_dir,
+            database=str(source.get("HARVESTER_DATABASE", "database", default="")),
+            pool_root=Path(source.get("HARVESTER_POOL", "pool_root", default=data_dir / "pool")),
         )
-        return cls(data_dir=data_dir, db_path=db_path)

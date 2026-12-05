@@ -9,7 +9,8 @@
     harvester journals  list | import-catalog --catalog FILE | enrich
     harvester status    inventory | catalog | downloads
 
-`deliver` (C1) arrives in H1.
+Files go into the enclave's shared pool (`pool_root`), the inventory into the
+enclave database (`database`, D51). `deliver` (C1) arrives in H1.
 """
 
 import argparse
@@ -20,7 +21,7 @@ from pathlib import Path
 from typing import Any, List, Optional
 
 from harvester import publishers
-from harvester.core import db, staging
+from harvester.core import db
 from harvester.core.catalog import parse_publisher_catalog
 from harvester.core.config import ConfigSource, HarvesterSettings
 from harvester.core.db import Journal, Publisher
@@ -30,7 +31,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="harvester", description=__doc__.split("\n")[0])
     parser.add_argument("--config", type=Path, default=None, help="Site config JSON (default config/harvester.json).")
     parser.add_argument("--env-file", type=Path, default=Path(".env"), help="Optional .env file.")
-    parser.add_argument("--db", type=Path, default=None, help="Database path (default from config).")
+    parser.add_argument("--db", default=None, help="Database conninfo (default: `database` in the config).")
     parser.add_argument("--journals", type=Path, default=db.DEFAULT_JOURNALS_PATH, help="Journal seed file.")
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -80,7 +81,8 @@ def build_parser() -> argparse.ArgumentParser:
                        help="Batch: stop before the data volume's used space (plus twice the largest object so far) passes this many GB.")
     fetch.add_argument("--no-pdf", action="store_true", help="XML only (not the default: the PDF is always wanted).")
     fetch.add_argument("--view", default=None)
-    fetch.add_argument("--output", type=Path, default=None, help="Single work: directory for its files.")
+    fetch.add_argument("--stop-file", type=Path, default=None,
+                       help="Batch: stop cleanly before the next work once this file exists.")
 
     probe = with_publisher(sub.add_parser("probe", help="Check which publisher APIs the credentials can use."))
     probe.add_argument("--quick", action="store_true", help="One low-volume request instead of the full audit.")
@@ -98,8 +100,9 @@ def build_parser() -> argparse.ArgumentParser:
     enrich.add_argument("--force", action="store_true")
     enrich.add_argument("--dry-run", action="store_true")
 
-    status = sub.add_parser("status", help="Summaries.")
-    status.add_argument("what", choices=["inventory", "catalog", "downloads", "config"])
+    status = sub.add_parser("status", help="Summaries, or where a work's files are.")
+    status.add_argument("what", choices=["inventory", "catalog", "downloads", "config", "where"])
+    status.add_argument("key", nargs="?", default=None, help="where: a work key, PII or DOI.")
     return parser
 
 
@@ -156,8 +159,8 @@ def _plan(journals: List[Journal], args: argparse.Namespace) -> List[tuple]:
     return plan
 
 
-def cmd_inventory(args: argparse.Namespace, source: ConfigSource, db_path: Path) -> int:
-    with db.connect(db_path) as conn:
+def cmd_inventory(args: argparse.Namespace, source: ConfigSource, database: str) -> int:
+    with db.connect(database) as conn:
         _seed(conn, args.journals)
         plan = _plan(_select_journals(conn, args), args)
         if args.dry_run:
@@ -194,24 +197,22 @@ def _print_quota(adapter: Any) -> None:
         print(format_quota(adapter.client.quota))
 
 
-def cmd_fetch(args: argparse.Namespace, source: ConfigSource, settings: HarvesterSettings, db_path: Path) -> int:
+def cmd_fetch(args: argparse.Namespace, source: ConfigSource, settings: HarvesterSettings, database: str) -> int:
     from harvester.publishers.elsevier import article_retrieval
 
     identifier = {name: getattr(args, name) for name in ("doi", "pii", "eid") if getattr(args, name)}
     if not identifier and not args.xml and not args.journal and not args.all_journals:
         raise SystemExit("fetch needs --doi/--pii/--eid, --xml, or --journal/--all-journals for a batch.")
 
-    with db.connect(db_path) as conn:
+    pool_root = settings.pool_root
+    with db.connect(database) as conn:
         _seed(conn, args.journals)
         if args.xml:
-            result = article_retrieval.register_local(conn, args.xml, args.pdf, journal_key=args.journal)
+            result = article_retrieval.register_local(conn, pool_root, args.xml, args.pdf, journal_key=args.journal)
         elif identifier:
             adapter = publishers.load(args.publisher, source)
-            (value,) = identifier.values()
-            out_dir = args.output or settings.data_dir / args.publisher / "single" / article_retrieval.safe_name(value)
-            result = adapter.fetch(conn, identifier, out_dir, view=args.view, journal_key=args.journal,
+            result = adapter.fetch(conn, identifier, pool_root, view=args.view, journal_key=args.journal,
                                    with_pdf=not args.no_pdf)
-            print("Wrote files to %s" % out_dir)
             _print_quota(adapter)
         else:
             adapter = publishers.load(args.publisher, source)
@@ -219,10 +220,11 @@ def cmd_fetch(args: argparse.Namespace, source: ConfigSource, settings: Harveste
             tally = {"n": 0}
 
             def progress(row: Any, outcome: str) -> None:
-                if outcome == "stopped_disk":
+                if outcome in ("stopped_disk", "stopped"):
                     import shutil
-                    usage = shutil.disk_usage(settings.data_dir)
-                    print("Stopped at %s %s %s (next work, not fetched) | %.1f GB used, %.1f GB free" % (
+                    usage = shutil.disk_usage(pool_root)
+                    print("Stopped%s at %s %s %s (next work, not fetched) | %.1f GB used, %.1f GB free" % (
+                        "" if outcome == "stopped_disk" else " (stop file)",
                         row["journal_key"], row["publication_year"], row["work_key"],
                         usage.used / 1e9, usage.free / 1e9), flush=True)
                     return
@@ -232,17 +234,20 @@ def cmd_fetch(args: argparse.Namespace, source: ConfigSource, settings: Harveste
                     print("%s %s %s: %s" % (row["journal_key"], row["publication_year"], row["work_key"], outcome), flush=True)
                 if tally["n"] % 100 == 0:
                     import shutil
-                    free = shutil.disk_usage(settings.data_dir).free / 1e9
+                    free = shutil.disk_usage(pool_root).free / 1e9
                     print("%d done, at %s %s | %s | %.1f GB free" % (
                         tally["n"], row["journal_key"], row["publication_year"],
                         ", ".join("%s=%s" % kv for kv in sorted(tally.items()) if kv[0] != "n"), free), flush=True)
 
-            counts = adapter.fetch_batch(conn, settings.data_dir, journal_key=args.journal, year=args.year,
+            counts = adapter.fetch_batch(conn, pool_root, journal_key=args.journal, year=args.year,
                                          limit=args.limit, retry_failed=args.retry_failed,
                                          with_pdf=not args.no_pdf, newest_first=args.newest_first,
                                          work_types=args.types.split(",") if args.types else None,
                                          min_free_bytes=int(args.min_free_gb * 1e9),
-                                         max_used_bytes=int(args.max_used_gb * 1e9), progress=progress)
+                                         max_used_bytes=int(args.max_used_gb * 1e9), progress=progress,
+                                         stop_file=args.stop_file)
+            if counts.pop("stopped", None):
+                print("Stopped: stop file %s exists. Remove it and re-run to resume." % args.stop_file)
             if counts.pop("stopped_disk", None):
                 print("Stopped: disk limit reached (min free %s GB, max used %s GB). Re-run to resume." % (
                     args.min_free_gb, args.max_used_gb))
@@ -277,8 +282,8 @@ def cmd_probe(args: argparse.Namespace, source: ConfigSource, settings: Harveste
     return 0
 
 
-def cmd_journals(args: argparse.Namespace, source: ConfigSource, db_path: Path) -> int:
-    with db.connect(db_path) as conn:
+def cmd_journals(args: argparse.Namespace, source: ConfigSource, database: str) -> int:
+    with db.connect(database) as conn:
         _seed(conn, args.journals)
         if args.journals_command == "list":
             for row in db.journal_counts(conn):
@@ -292,7 +297,7 @@ def cmd_journals(args: argparse.Namespace, source: ConfigSource, db_path: Path) 
             publisher, journals = parse_publisher_catalog(args.catalog)
             db.upsert_publisher(conn, publisher)
             db.upsert_journals(conn, journals)
-            print("Imported %s journals for %s/%s into %s." % (len(journals), publisher.name, publisher.platform, db_path))
+            print("Imported %s journals for %s/%s." % (len(journals), publisher.name, publisher.platform))
             return 0
 
         selected = db.load_journals_from_database(conn, args.publisher, args.priority, args.journal)
@@ -319,10 +324,11 @@ def cmd_journals(args: argparse.Namespace, source: ConfigSource, db_path: Path) 
     return 0
 
 
-def cmd_status(args: argparse.Namespace, source: ConfigSource, settings: HarvesterSettings, db_path: Path) -> int:
+def cmd_status(args: argparse.Namespace, source: ConfigSource, settings: HarvesterSettings, database: str) -> int:
     if args.what == "config":
         print("Data directory: %s" % settings.data_dir)
-        print("Database: %s" % db_path)
+        print("Database: %s" % (database or "not configured"))
+        print("Pool: %s" % settings.pool_root)
         for key in publishers.adapters():
             try:
                 adapter = publishers.load(key, source)
@@ -336,7 +342,10 @@ def cmd_status(args: argparse.Namespace, source: ConfigSource, settings: Harvest
             ))
         return 0
 
-    with db.connect(db_path) as conn:
+    if args.what == "where":
+        return cmd_where(args, settings, database)
+
+    with db.connect(database) as conn:
         _seed(conn, args.journals)
         if args.what == "inventory":
             for row in db.inventory_summary(conn):
@@ -363,21 +372,50 @@ def cmd_status(args: argparse.Namespace, source: ConfigSource, settings: Harvest
     return 0
 
 
+def cmd_where(args: argparse.Namespace, settings: HarvesterSettings, database: str) -> int:
+    """A work's files in the pool, found by work key, PII or DOI."""
+    from harvester.core import pool
+
+    if not args.key:
+        raise SystemExit("status where needs a work key, PII or DOI.")
+    unformatted = "".join(ch for ch in args.key if ch.isalnum())
+    with db.connect(database, read_only=True) as conn:
+        works = conn.execute(
+            "SELECT publisher_key, work_key, journal_key, publication_year, title, xml_kind, download_status "
+            "FROM works WHERE work_key = ? OR work_key = ? OR publisher_id = ? OR lower(doi) = lower(?)",
+            (args.key, unformatted, unformatted, args.key),
+        ).fetchall()
+        if not works:
+            print("No work matches %s." % args.key)
+            return 1
+        for w in works:
+            print("%s | %s | %s %s | xml=%s | %s | %s" % (
+                w["publisher_key"], w["work_key"], w["journal_key"], w["publication_year"],
+                w["xml_kind"], w["download_status"], w["title"] or ""))
+            for o in conn.execute(
+                "SELECT role, sha256, size_bytes FROM objects WHERE publisher_key = ? AND work_key = ? ORDER BY role",
+                (w["publisher_key"], w["work_key"]),
+            ).fetchall():
+                path = pool.path_for(settings.pool_root, o["sha256"])
+                print("  %s | %s bytes | %s%s" % (o["role"], o["size_bytes"], path, "" if path.exists() else " (missing)"))
+    return 0
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     source = ConfigSource.load(args.config, args.env_file)
     settings = HarvesterSettings.load(source)
-    db_path = args.db or settings.db_path
+    database = args.db or settings.database
 
     if args.command == "inventory":
-        return cmd_inventory(args, source, db_path)
+        return cmd_inventory(args, source, database)
     if args.command == "fetch":
-        return cmd_fetch(args, source, settings, db_path)
+        return cmd_fetch(args, source, settings, database)
     if args.command == "probe":
         return cmd_probe(args, source, settings)
     if args.command == "journals":
-        return cmd_journals(args, source, db_path)
-    return cmd_status(args, source, settings, db_path)
+        return cmd_journals(args, source, database)
+    return cmd_status(args, source, settings, database)
 
 
 if __name__ == "__main__":

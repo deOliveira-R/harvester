@@ -9,7 +9,8 @@ The flow for every work:
    PDF is the first page only. For raw or no XML the PDF is the text source; for
    structured XML it is kept as the reference for evaluating and training OCR.
 
-Every file goes through harvester.core.staging and gets a sha256.
+Every file goes into the enclave's shared pool (harvester.core.pool), named by its
+sha256, and the work's objects rows hold Harvester's refs on it (D52).
 """
 
 import re
@@ -19,7 +20,7 @@ from urllib.parse import quote, urlencode
 
 import requests
 
-from harvester.core import db, staging
+from harvester.core import db, pool
 from harvester.core.db import Journal
 
 from . import scopus_inventory
@@ -68,10 +69,6 @@ def main_pdf_eid(xml_bytes: Optional[bytes], sd_eid: Optional[str], pii: Optiona
     return None
 
 
-def safe_name(value: str) -> str:
-    return re.sub(r"[^A-Za-z0-9._-]+", "_", value).strip("_")[:160] or "elsevier"
-
-
 def _get(client: ElsevierClient, conn: Any, endpoint: str, url: str, query: str, accept: str):
     """GET one object; 404 returns None (the publisher has no such object)."""
     try:
@@ -90,7 +87,7 @@ def _get(client: ElsevierClient, conn: Any, endpoint: str, url: str, query: str,
 def fetch_work(
     client: ElsevierClient,
     conn: Any,
-    out_dir: Path,
+    pool_root: Path,
     doi: Optional[str] = None,
     pii: Optional[str] = None,
     eid: Optional[str] = None,
@@ -100,7 +97,7 @@ def fetch_work(
     with_pdf: bool = True,
     work_key: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Fetch one work's XML (if any) and PDF into out_dir, and record them.
+    """Fetch one work's XML (if any) and PDF into the pool, and record them.
 
     work_key, when given (batch fetch), is the inventoried work the files belong to;
     otherwise the work is found by identifier or created from the XML.
@@ -110,7 +107,7 @@ def fetch_work(
     xml_response = _get(client, conn, ENDPOINT_XML, xml_url, query, "text/xml")
     xml_bytes = xml_response.content if xml_response is not None else None
 
-    xml = staging.write_file(out_dir / "article.xml", xml_bytes) if xml_bytes else None
+    xml = pool.write_bytes(pool_root, xml_bytes) if xml_bytes else None
     pdf = None
     pdf_url = None
     if with_pdf:
@@ -121,7 +118,7 @@ def fetch_work(
             if pdf_response is not None:
                 if not pdf_response.content.startswith(b"%PDF"):
                     raise RuntimeError("Object Retrieval returned a non-PDF body for %s" % pdf_eid)
-                pdf = staging.write_file(out_dir / "main.pdf", pdf_response.content)
+                pdf = pool.write_bytes(pool_root, pdf_response.content)
 
     if xml is None and pdf is None:
         raise RuntimeError("Neither XML nor PDF is available for %s" % query)
@@ -194,8 +191,8 @@ def _resolve_work(
 
 def record_files(
     conn: Any,
-    xml: Optional[staging.StagedFile],
-    pdf: Optional[staging.StagedFile],
+    xml: Optional[pool.StoredFile],
+    pdf: Optional[pool.StoredFile],
     journal_key: Optional[str] = None,
     source: str = "local_elsevier_xml",
     xml_url: str = "",
@@ -204,7 +201,11 @@ def record_files(
     fallback: Optional[Dict[str, Optional[str]]] = None,
     work_key: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Classify the XML (if any) and record the work's XML and PDF as objects."""
+    """Classify the XML (if any) and record the work's XML and PDF as objects.
+
+    The work's status and its objects (with their pool refs) commit together, so a
+    work is never complete without its refs, nor holds refs while still pending.
+    """
     meta = classify_article_xml(xml.path) if xml else None
     if not (work_key and db.work_exists(conn, PUBLISHER, work_key)):
         work_key = _resolve_work(conn, meta, journal_key, source, fallback or {})
@@ -212,15 +213,15 @@ def record_files(
 
     if xml:
         db.upsert_object(
-            conn, PUBLISHER, work_key, role="fulltext_xml", local_path=xml.path, source=source,
+            conn, PUBLISHER, work_key, role="fulltext_xml", sha256=xml.sha256, source=source,
             media_type="text/xml", status="downloaded", xml_kind=status["xml_kind"],
-            source_url=xml_url, sha256=xml.sha256, size_bytes=xml.size_bytes,
+            source_url=xml_url, size_bytes=xml.size_bytes,
         )
     if pdf:
         db.upsert_object(
-            conn, PUBLISHER, work_key, role="fulltext_pdf", local_path=pdf.path,
+            conn, PUBLISHER, work_key, role="fulltext_pdf", sha256=pdf.sha256,
             source=ENDPOINT_PDF if pdf_url else source, media_type="application/pdf",
-            status="downloaded", source_url=pdf_url, sha256=pdf.sha256, size_bytes=pdf.size_bytes,
+            status="downloaded", source_url=pdf_url, size_bytes=pdf.size_bytes,
         )
     conn.commit()
 
@@ -235,20 +236,22 @@ def record_files(
 
 def register_local(
     conn: Any,
+    pool_root: Path,
     xml_path: Optional[Path],
     pdf_path: Optional[Path],
     journal_key: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Record an XML and/or PDF already on disk (the prototype's register-local-article-xml)."""
-    xml = staging.describe(xml_path) if xml_path else None
-    pdf = staging.describe(pdf_path) if pdf_path and pdf_path.exists() else None
+    """Copy an XML and/or PDF already on disk into the pool and record them
+    (the prototype's register-local-article-xml). The originals are left alone."""
+    xml = pool.copy_in(pool_root, xml_path) if xml_path else None
+    pdf = pool.copy_in(pool_root, pdf_path) if pdf_path and pdf_path.exists() else None
     return record_files(conn, xml, pdf, journal_key=journal_key)
 
 
 def fetch_batch(
     client: ElsevierClient,
     conn: Any,
-    data_dir: Path,
+    pool_root: Path,
     journal_key: Optional[str] = None,
     year: Optional[int] = None,
     limit: int = 0,
@@ -259,6 +262,7 @@ def fetch_batch(
     min_free_bytes: int = 0,
     max_used_bytes: int = 0,
     progress=None,
+    stop_file: Optional[Path] = None,
 ) -> Dict[str, int]:
     """Fetch every inventoried work whose download is not complete.
 
@@ -266,16 +270,22 @@ def fetch_batch(
     volume has less than min_free_bytes free, or when its used space plus twice
     the largest object fetched so far would pass max_used_bytes. The work it
     stopped at is passed to progress with outcome "stopped_disk"; a re-run
-    resumes there, since completed works are skipped.
+    resumes there, since completed works are skipped. If stop_file exists before a
+    work, it stops there too (counts["stopped"] = 1): a clean stop between works.
     """
     import shutil
 
     counts: Dict[str, int] = {}
     rows = db.works_to_fetch(conn, PUBLISHER, journal_key, year, limit, retry_failed, newest_first, work_types)
     for row in rows:
+        if stop_file is not None and stop_file.exists():
+            counts["stopped"] = 1
+            if progress:
+                progress(row, "stopped")
+            break
         if min_free_bytes or max_used_bytes:
-            data_dir.mkdir(parents=True, exist_ok=True)
-            usage = shutil.disk_usage(data_dir)
+            pool_root.mkdir(parents=True, exist_ok=True)
+            usage = shutil.disk_usage(pool_root)
             largest = conn.execute(
                 "SELECT COALESCE(MAX(size_bytes), 0) FROM objects WHERE publisher_key = ?", (PUBLISHER,)
             ).fetchone()[0]
@@ -287,10 +297,9 @@ def fetch_batch(
                     progress(row, "stopped_disk")
                 break
         data = db._json_dict(row["publisher_data"])
-        out_dir = data_dir / PUBLISHER / row["journal_key"] / str(row["publication_year"] or "unknown") / safe_name(row["work_key"])
         try:
             result = fetch_work(
-                client, conn, out_dir,
+                client, conn, pool_root,
                 pii=row["publisher_id"] or None,
                 doi=None if row["publisher_id"] else row["doi"],
                 sd_eid=data.get("sd_eid"),
@@ -299,6 +308,8 @@ def fetch_batch(
             )
             key = "%s+pdf" % result["xml_kind"] if result["pdf_status"] == "downloaded" else "%s, no pdf" % result["xml_kind"]
         except (requests.HTTPError, requests.RequestException, RuntimeError, ValueError) as exc:
+            # No work state was written yet (record_files writes it all, last), so
+            # the request log rows of this attempt are kept and committed here.
             conn.execute(
                 "UPDATE works SET download_status = 'failed', last_error = ? WHERE publisher_key = ? AND work_key = ?",
                 (str(exc)[:500], PUBLISHER, row["work_key"]),

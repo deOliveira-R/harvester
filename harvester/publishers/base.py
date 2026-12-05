@@ -1,15 +1,14 @@
 """The interface every publisher adapter implements (D24).
 
-The shared pieces (rate-limited HTTP, retries, the database, staging) are in
+The shared pieces (rate-limited HTTP, retries, the database, the pool) are in
 harvester.core; an adapter supplies the publisher's own endpoints and parsing.
 Whether a config-only adapter is enough is decided after the second publisher.
 """
 
-import sqlite3
 from pathlib import Path
 from typing import Any, Dict, Optional, Protocol
 
-from harvester.core.db import Journal
+from harvester.core.db import Connection, Journal
 
 
 class Publisher(Protocol):
@@ -17,7 +16,7 @@ class Publisher(Protocol):
 
     def inventory(
         self,
-        conn: sqlite3.Connection,
+        conn: Connection,
         journal: Journal,
         year: Optional[int],
         **options: Any,
@@ -27,12 +26,12 @@ class Publisher(Protocol):
 
     def fetch(
         self,
-        conn: sqlite3.Connection,
+        conn: Connection,
         identifier: Dict[str, str],
-        output: Path,
+        pool_root: Path,
         **options: Any,
     ) -> Dict[str, Any]:
-        """Fetch one work's full text into output and record it."""
+        """Fetch one work's full text into the pool and record it."""
         ...
 
     def probe(self) -> Dict[str, Any]:

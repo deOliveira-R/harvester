@@ -1,6 +1,7 @@
 {
   "data_dir": "data",
-  "db_path": "data/inventory/harvester.sqlite",
+  "database": "host=/path/to/cluster/run dbname=enclave user=harvester",
+  "pool_root": "/path/to/pool",
   "publishers": {
     "elsevier": {
       "apikey": "replace-with-your-elsevier-api-key",

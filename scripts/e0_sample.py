@@ -4,12 +4,14 @@ Grimoire's retrieval eval set (E0) needs full text for a sample of the three D45
 journals. Per journal, pick N research works (full-length articles, reviews, short
 communications), 70% from RECENT_FROM onwards and 30% earlier, spread evenly over
 the years in each band, with a fixed seed. Then fetch each with Harvester's normal
-flow (D50: XML of any kind, plus the PDF). Re-running resumes: completed works are
-skipped. The pick list is written beside the data, so the sample is reproducible.
+flow (D50: XML of any kind, plus the PDF) into the pool. Re-running resumes:
+completed works are skipped. The pick list is written beside the data, so the
+sample is reproducible; `manifest` adds each pick's xml_kind and file sha256s.
 
     python scripts/e0_sample.py pick   [--per-journal 1000]
     python scripts/e0_sample.py fetch
     python scripts/e0_sample.py report
+    python scripts/e0_sample.py manifest
 """
 
 import argparse
@@ -67,7 +69,7 @@ def cmd_pick(conn, out: Path, per_journal: int) -> None:
     print("Wrote %d picks to %s" % (len(sample), out))
 
 
-def cmd_fetch(conn, out: Path, data_dir: Path) -> int:
+def cmd_fetch(conn, out: Path, pool_root: Path) -> int:
     picks = json.loads(out.read_text())["works"]
     client = ElsevierClient(ElsevierSettings.load(ConfigSource.load()))
     counts = Counter()
@@ -79,9 +81,8 @@ def cmd_fetch(conn, out: Path, data_dir: Path) -> int:
             counts["already"] += 1
             continue
         data = json.loads(row["publisher_data"])
-        out_dir = data_dir / "elsevier" / row["journal_key"] / str(row["publication_year"]) / ar.safe_name(row["work_key"])
         try:
-            result = ar.fetch_work(client, conn, out_dir, pii=row["publisher_id"], sd_eid=data.get("sd_eid"),
+            result = ar.fetch_work(client, conn, pool_root, pii=row["publisher_id"], sd_eid=data.get("sd_eid"),
                                    work_key=row["work_key"])
             outcome = "%s+pdf" % result["xml_kind"] if result["pdf_status"] == "downloaded" else "%s, no pdf" % result["xml_kind"]
         except Exception as exc:  # record and continue; the report lists failures
@@ -126,18 +127,50 @@ def cmd_report(conn, out: Path) -> None:
         print("%s: %d files, %.2f GB" % (role, n, (b or 0) / 1e9))
 
 
+def cmd_manifest(conn, out: Path, pool_root: Path) -> int:
+    """Add journal, work_key, xml_kind and each file's sha256 to every pick, after
+    checking that every file is in the pool with the recorded hash."""
+    from harvester.core import pool
+
+    spec = json.loads(out.read_text())
+    bad = []
+    for pick in spec["works"]:
+        work = conn.execute("SELECT xml_kind FROM works WHERE publisher_key = 'elsevier' AND work_key = ?",
+                            (pick["work_key"],)).fetchone()
+        pick["xml_kind"] = work["xml_kind"]
+        pick["files"] = {}
+        for obj in conn.execute("SELECT role, sha256, size_bytes, media_type FROM objects "
+                                "WHERE publisher_key = 'elsevier' AND work_key = ? ORDER BY role", (pick["work_key"],)):
+            path = pool.path_for(pool_root, obj["sha256"])
+            if not path.exists() or pool.sha256_of(path) != obj["sha256"]:
+                bad.append((pick["work_key"], obj["role"]))
+            pick["files"][obj["role"]] = {"sha256": obj["sha256"], "size_bytes": obj["size_bytes"],
+                                          "media_type": obj["media_type"]}
+    if bad:
+        print("Not written: %d files missing or with a wrong hash, e.g. %s" % (len(bad), bad[:5]), file=sys.stderr)
+        return 1
+    spec["pool_layout"] = "{root}/{ab}/{cd}/{sha256}"
+    tmp = out.with_suffix(".json.part")
+    tmp.write_text(json.dumps(spec, indent=1))
+    tmp.replace(out)
+    print("Wrote %d picks with file hashes to %s" % (len(spec["works"]), out))
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    parser.add_argument("command", choices=["pick", "fetch", "report"])
+    parser.add_argument("command", choices=["pick", "fetch", "report", "manifest"])
     parser.add_argument("--per-journal", type=int, default=1000)
     args = parser.parse_args()
     settings = HarvesterSettings.load(ConfigSource.load())
     out = settings.data_dir / "e0" / "e0_sample.json"
-    with db.connect(settings.db_path) as conn:
+    with db.connect(settings.database) as conn:
         if args.command == "pick":
             cmd_pick(conn, out, args.per_journal)
         elif args.command == "fetch":
-            return cmd_fetch(conn, out, settings.data_dir)
+            return cmd_fetch(conn, out, settings.pool_root)
+        elif args.command == "manifest":
+            return cmd_manifest(conn, out, settings.pool_root)
         else:
             cmd_report(conn, out)
     return 0

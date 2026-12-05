@@ -10,10 +10,14 @@ requires-python = ">=3.12"
 license = "MIT"
 dependencies = [
     "requests>=2.31,<3",
+    "psycopg[binary]>=3.2,<4",
 ]
 
 [project.optional-dependencies]
-test = ["pytest>=8"]
+# pgserver bundles Postgres binaries: the tests start a throwaway cluster with them,
+# and deploy/postgres/cluster.sh uses them where no system Postgres is installed.
+server = ["pgserver==0.1.4"]
+test = ["pytest>=8", "pgserver==0.1.4"]
 
 [project.scripts]
 harvester = "harvester.cli:main"

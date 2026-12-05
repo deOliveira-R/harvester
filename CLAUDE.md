@@ -2,7 +2,7 @@
 
 Harvester acquires scholarly literature from publishers and hands it to Grimoire through contract C1,
 the Payload API. It is a plain, unattended server: publisher adapters, an inventory, a scheduler, a
-staging store, a C1 client and a small file server. **It never parses, OCRs or embeds anything**;
+shared file pool, a C1 client and a small file server. **It never parses, OCRs or embeds anything**;
 Grimoire and its extraction service do that.
 
 ## Where the design lives
@@ -55,7 +55,7 @@ target layout **with no new features**:
 
 ```
 harvester/
-  core/          config, rate limiter, retry, scheduler, staging, db, c1_client, file_server
+  core/          config, rate limiter, retry, scheduler, pool, db, c1_client, file_server
   publishers/
     base.py      Publisher protocol: inventory(journal, year) · fetch(work) · probe()
     elsevier/    client (elsapy), scopus_inventory, article_retrieval, xml_classify, probe
@@ -86,11 +86,14 @@ H0 is done when all of these hold (write them as tests first):
 5. `prototype/` is deleted at the end of H0, except `epub_tei.py` and `tei_html.py`, which move to
    `attic/` with a note pointing at Grimoire's extraction service (D35).
 
-**Database during H0:** D34 says Postgres, but H0 adds no features, so keep SQLite behind `core/db`
-for now and make the schema Postgres-compatible. The switch to Postgres is its own change after H0,
-approved by Rodrigo. Ask before changing the data model (same rule as Grimoire).
+**Database and files (done after H0, approved by Rodrigo):** Postgres per D51, in the `harvester`
+schema of the enclave database; files in the shared pool per D52 (`core/pool.py`). The cluster is
+run as an ordinary user with `deploy/postgres/cluster.sh` (binaries from the `pgserver` wheel, since
+this machine has no root and rootless containers don't work). `deploy/postgres/enclave.sql` sets up
+roles, schemas and `pool.refs`, and moves to grimoire-contracts at H2. Ask before changing the data
+model (same rule as Grimoire).
 
-**Not in H0:** the C1 client, the file server, the scheduler, the edge role, Postgres, a second
+**Not in H0:** the C1 client, the file server, the scheduler, the edge role, a second
 publisher. Those are H1 and later.
 
 ## Real data on this machine (not in the repo)
@@ -127,7 +130,11 @@ Contract changes are proposed to that session, and land in the Grimoire repo.
 ```bash
 python3.12 -m venv .venv && . .venv/bin/activate
 pip install -e '.[test]'
-pytest                                        # offline
+pytest                                        # offline; starts a throwaway Postgres cluster in /tmp
 HARVESTER_PROTOTYPE_DB=~/imports/elsevier_access_zip/extracted/elsevier_access/data/inventory/articles.sqlite \
   pytest -m live -s                           # criterion 1, ~6 min at 1 req/s
+deploy/postgres/cluster.sh start <cluster dir> # after a reboot: the site cluster (path in config/harvester.json)
+harvester status where <pii>                  # a work's files in the pool
 ```
+
+A running batch fetch stops cleanly between works when its `--stop-file` appears.

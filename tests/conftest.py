@@ -1,7 +1,11 @@
 import json
+import shutil
+import subprocess
+import tempfile
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+import psycopg
 import pytest
 
 from harvester.core import db
@@ -10,9 +14,44 @@ from harvester.core.db import Journal, Publisher
 REPO = Path(__file__).resolve().parents[1]
 
 
+@pytest.fixture(scope="session")
+def enclave():
+    """A throwaway enclave cluster (deploy/postgres/cluster.sh, enclave.sql) for the
+    whole test session, under the system temp dir (a short socket path)."""
+    root = Path(tempfile.mkdtemp(prefix="hv-pg-"))
+    script = REPO / "deploy" / "postgres" / "cluster.sh"
+    subprocess.run([str(script), "init", str(root / "c"), "test"], check=True, capture_output=True)
+    try:
+        yield {"host": str(root / "c" / "run"), "dbname": "test"}
+    finally:
+        subprocess.run([str(script), "stop", str(root / "c")], capture_output=True)
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def _admin(enclave):
+    return psycopg.connect(host=enclave["host"], dbname=enclave["dbname"], user="postgres", autocommit=True)
+
+
 @pytest.fixture
-def conn(tmp_path):
-    with db.connect(tmp_path / "h.sqlite") as connection:
+def dsn(enclave):
+    """Conninfo for the harvester role, on an empty harvester schema and no refs."""
+    with _admin(enclave) as admin:
+        admin.execute("DROP SCHEMA IF EXISTS harvester CASCADE")
+        admin.execute("CREATE SCHEMA harvester AUTHORIZATION harvester")
+        admin.execute("ALTER TABLE pool.refs NO FORCE ROW LEVEL SECURITY")
+        admin.execute("DELETE FROM pool.refs")
+        admin.execute("ALTER TABLE pool.refs FORCE ROW LEVEL SECURITY")
+    return "host=%s dbname=%s user=harvester" % (enclave["host"], enclave["dbname"])
+
+
+@pytest.fixture
+def pool_root(tmp_path):
+    return tmp_path / "pool"
+
+
+@pytest.fixture
+def conn(dsn):
+    with db.connect(dsn) as connection:
         db.initialize(connection)
         db.upsert_publisher(connection, Publisher(key="elsevier", name="Elsevier"))
         db.upsert_journals(connection, db.load_journals(REPO / "config" / "journals.json"))
