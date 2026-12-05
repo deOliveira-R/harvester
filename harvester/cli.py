@@ -76,6 +76,8 @@ def build_parser() -> argparse.ArgumentParser:
                        help="Batch: only these work types, comma-separated (Elsevier: fla,rev,sco = research).")
     fetch.add_argument("--min-free-gb", type=float, default=0,
                        help="Batch: stop when the data volume has less than this many GB free.")
+    fetch.add_argument("--max-used-gb", type=float, default=0,
+                       help="Batch: stop before the data volume's used space (plus twice the largest object so far) passes this many GB.")
     fetch.add_argument("--no-pdf", action="store_true", help="XML only (not the default: the PDF is always wanted).")
     fetch.add_argument("--view", default=None)
     fetch.add_argument("--output", type=Path, default=None, help="Single work: directory for its files.")
@@ -217,6 +219,13 @@ def cmd_fetch(args: argparse.Namespace, source: ConfigSource, settings: Harveste
             tally = {"n": 0}
 
             def progress(row: Any, outcome: str) -> None:
+                if outcome == "stopped_disk":
+                    import shutil
+                    usage = shutil.disk_usage(settings.data_dir)
+                    print("Stopped at %s %s %s (next work, not fetched) | %.1f GB used, %.1f GB free" % (
+                        row["journal_key"], row["publication_year"], row["work_key"],
+                        usage.used / 1e9, usage.free / 1e9), flush=True)
+                    return
                 tally["n"] += 1
                 tally[outcome] = tally.get(outcome, 0) + 1
                 if outcome == "failed" or args.limit and args.limit <= 20:
@@ -232,9 +241,11 @@ def cmd_fetch(args: argparse.Namespace, source: ConfigSource, settings: Harveste
                                          limit=args.limit, retry_failed=args.retry_failed,
                                          with_pdf=not args.no_pdf, newest_first=args.newest_first,
                                          work_types=args.types.split(",") if args.types else None,
-                                         min_free_bytes=int(args.min_free_gb * 1e9), progress=progress)
+                                         min_free_bytes=int(args.min_free_gb * 1e9),
+                                         max_used_bytes=int(args.max_used_gb * 1e9), progress=progress)
             if counts.pop("stopped_disk", None):
-                print("Stopped: less than %s GB free on the data volume." % args.min_free_gb)
+                print("Stopped: disk limit reached (min free %s GB, max used %s GB). Re-run to resume." % (
+                    args.min_free_gb, args.max_used_gb))
             print("Fetched: " + (", ".join("%s=%s" % item for item in sorted(counts.items())) or "nothing to do"))
             _print_quota(adapter)
             return 0 if "failed" not in counts else 1

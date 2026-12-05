@@ -176,3 +176,22 @@ def test_batch_stops_at_disk_reserve(conn, pne, tmp_path, monkeypatch):
     monkeypatch.setattr(shutil, "disk_usage", lambda path: Usage(next(free)))
     counts = ar.fetch_batch(client, conn, tmp_path / "data", min_free_bytes=5 * 10**9)
     assert counts == {"raw+pdf": 2, "stopped_disk": 1}
+
+
+def test_batch_stops_before_used_limit(conn, pne, tmp_path, monkeypatch):
+    """Hard check: stop before a work if used + 2 x largest object would pass the limit."""
+    import shutil
+    si.inventory_year(FakeScopus([scopus_entry(n) for n in range(5)]), conn, pne, 2003)
+    client = FakeElsevier(xml=_xml_bytes(tmp_path, RAW))
+    used = iter([0, 0, 10**9 - 10])  # third check: near the limit, so 2 x largest passes it
+
+    class Usage:
+        def __init__(self, u):
+            self.used, self.free = u, 10**12
+    monkeypatch.setattr(shutil, "disk_usage", lambda path: Usage(next(used)))
+    seen = []
+    counts = ar.fetch_batch(client, conn, tmp_path / "data", max_used_bytes=10**9,
+                            progress=lambda row, outcome: seen.append(outcome))
+    assert counts == {"raw+pdf": 2, "stopped_disk": 1}
+    assert seen == ["raw+pdf", "raw+pdf", "stopped_disk"]
+    assert conn.execute("SELECT COUNT(*) FROM works WHERE download_status = 'complete'").fetchone()[0] == 2

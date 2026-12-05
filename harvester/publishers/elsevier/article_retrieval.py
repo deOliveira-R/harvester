@@ -257,23 +257,34 @@ def fetch_batch(
     newest_first: bool = False,
     work_types: Optional[List[str]] = None,
     min_free_bytes: int = 0,
+    max_used_bytes: int = 0,
     progress=None,
 ) -> Dict[str, int]:
     """Fetch every inventoried work whose download is not complete.
 
     Stops before a work (and returns counts["stopped_disk"] = 1) when the data
-    volume has less than min_free_bytes free, so a large fetch fills the disk up
-    to a reserve and can be resumed later.
+    volume has less than min_free_bytes free, or when its used space plus twice
+    the largest object fetched so far would pass max_used_bytes. The work it
+    stopped at is passed to progress with outcome "stopped_disk"; a re-run
+    resumes there, since completed works are skipped.
     """
     import shutil
 
     counts: Dict[str, int] = {}
     rows = db.works_to_fetch(conn, PUBLISHER, journal_key, year, limit, retry_failed, newest_first, work_types)
     for row in rows:
-        if min_free_bytes:
+        if min_free_bytes or max_used_bytes:
             data_dir.mkdir(parents=True, exist_ok=True)
-            if shutil.disk_usage(data_dir).free < min_free_bytes:
+            usage = shutil.disk_usage(data_dir)
+            largest = conn.execute(
+                "SELECT COALESCE(MAX(size_bytes), 0) FROM objects WHERE publisher_key = ?", (PUBLISHER,)
+            ).fetchone()[0]
+            if (min_free_bytes and usage.free < min_free_bytes) or (
+                max_used_bytes and usage.used + 2 * largest > max_used_bytes
+            ):
                 counts["stopped_disk"] = 1
+                if progress:
+                    progress(row, "stopped_disk")
                 break
         data = db._json_dict(row["publisher_data"])
         out_dir = data_dir / PUBLISHER / row["journal_key"] / str(row["publication_year"] or "unknown") / safe_name(row["work_key"])
