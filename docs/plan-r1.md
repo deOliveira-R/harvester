@@ -1,6 +1,6 @@
 # R1 · Harvester interface (copy)
 
-> Copied from Grimoire's v2 plan (`.claude/plans/v2-living-plan.md`, commit 08b5c6d), region R1. The proposed shared-pool deployment (D51–D54, awaiting approval) is in that plan's decision log, not in R1 yet. **The Grimoire plan is authoritative**: if this copy and it disagree, the Grimoire plan wins. Decisions cited as Dnn are in that plan's decision log; the ones Harvester depends on are summarised in this repo's CLAUDE.md.
+> Copied from Grimoire's v2 plan (`.claude/plans/v2-living-plan.md`, commit 229431f), region R1. **The Grimoire plan is authoritative**: if this copy and it disagree, the Grimoire plan wins. Decisions cited as Dnn are in that plan's decision log; the ones Harvester depends on are summarised in this repo's CLAUDE.md.
 
 Harvester acquires literature from publishers and hands it to Grimoire through contract C1, the Payload API. This section defines C1, its conformance kit, and Harvester's own design as far as Grimoire depends on it. Harvester's code lives in its own repo (D33).
 
@@ -24,34 +24,54 @@ Harvester never writes to Grimoire's database or file store, and Grimoire never 
 
 Harvester is a plain, unattended server: a scheduler, publisher adapters, a staging store, a C1 client and a small file server (D34). It does no parsing.
 
-**Roles (D23).** One image runs in one of two roles; only the inner Harvester speaks C1.
+**Roles (D54).** One image, two roles. Only `harvester-grimoire` speaks C1, and only it touches the pool and Postgres.
 
 | Role | Where it runs | What it does |
 | --- | --- | --- |
-| `all` | beside Grimoire, in its own compose stack | runs publisher adapters, collects packages from edges, stages files, speaks C1 |
-| `edge` | standalone on a DMZ host | receives SFTP drops or runs a listener; checks each package is complete; holds it until the inner Harvester has it |
+| `harvester-grimoire` | inside the enclave, beside Grimoire | runs publisher adapters, pulls from the DMZ if there is one, writes files into the shared pool, speaks C1 |
+| `harvester-dmz` (optional) | outside, on a DMZ host | receives pushed deliveries (SFTP or a listener); checks each package is complete; holds it until harvester-grimoire has fetched and verified it |
 
-**Edge to inner handoff.** The inner Harvester always fetches, by rsync over SSH from the edge. The edge only receives files from publishers and answers "what is ready?". `handoff.mode` sets how the inner side learns a package is ready:
+A DMZ exists only when someone must push to us. Publishers we can pull from directly need none. The DMZ never sees the pool, and holds publisher content only until harvester-grimoire has it (invariant 14, D37).
 
-| `handoff.mode` | How the inner side learns a package is ready | Connections the firewall must allow |
-| --- | --- | --- |
-| `poll` (default) | asks the edge every `handoff.poll_interval` | inner → edge (SSH, HTTPS) |
-| `notify` | the edge sends a short "package ready" message; the inner side also polls on a long interval in case a message is lost | the same, plus one HTTPS endpoint edge → inner |
+**DMZ to enclave handoff.** harvester-grimoire always pulls, by rsync or SFTP over SSH. The DMZ back end is one of:
 
-After fetching, the inner side checks the hashes and marks the package received on the edge, which then deletes its copy. The edge never holds credentials for the inside network.
+| Back end | How harvester-grimoire learns a package is ready | How completeness is known | Connections the firewall must allow |
+| --- | --- | --- | --- |
+| (i) harvester-dmz, `notify` | a short "package ready" message, plus a long-interval poll in case one is lost | harvester-dmz checks the package | enclave → DMZ (SSH, HTTPS), plus one HTTPS endpoint DMZ → enclave |
+| (ii) harvester-dmz, `poll` (default) | asks the DMZ every `handoff.poll_interval` | harvester-dmz checks the package | enclave → DMZ (SSH, HTTPS) |
+| (iii) bare SFTP drop | polls the drop | a done-marker agreed with the sender; "unchanged for N minutes" is a fallback, logged whenever used | enclave → DMZ (SSH); harvester-grimoire needs write access to remove verified packages |
 
-**Database.** A separate Postgres database and role. A small site may host it on the same Postgres server, but it is never shared with Grimoire. Tables, mapped from the prototype:
+After fetching, harvester-grimoire checks the hashes, then marks the package received (i, ii) or removes it from the drop (iii). The DMZ never holds credentials for the inside network.
+
+**Database (D51).** One Postgres server per enclave, shared with Grimoire, with four schemas and separate roles:
+
+- `harvester`: written only by the harvester role. Tables below.
+- `grimoire`: written only by the grimoire role; the harvester role has no access.
+- `c1`: versioned views over Harvester's data (`c1.works_v1`, …), owned by Harvester and part of contract C1. Grimoire's only grant on Harvester data is SELECT on `c1`; it never reads `harvester.*`.
+- `pool`: `refs(sha256, owner, ref_id)`. Each role inserts and deletes only its own rows (row-level security).
+
+harvester-dmz never connects to this server; it keeps a local store of its own.
+
+`harvester` schema tables, mapped from the prototype:
 
 | Table | Holds | From the prototype |
 | --- | --- | --- |
 | `publishers`, `journals` | catalog: priority (P0–P2), ISSNs, start year, enabled flag, RAG-use note | same tables |
 | `works` | one row per publisher record: identifiers, CSL-JSON metadata, inventory status, entitlement status, XML kind | `articles`; Elsevier-only columns move to a `publisher_data` JSON column |
-| `objects` | staged files: sha256, role, media type, size, staging path | `article_assets` |
+| `objects` | fetched files: sha256, role, media type, size (the path follows from the sha256, D52) | `article_assets` |
 | `requests` | every publisher call, with status and quota headers | `request_log` |
 | `inventory_shards` | resumable inventory progress per journal and year | same |
 | `deliveries` | C1 payloads sent: manifest, status, per-record outcomes from Grimoire | new |
 
-Staged files sit under `staging/<sha256[0:2]>/<sha256>`. A file is deleted only after Grimoire reports a terminal status for every delivery that references it.
+**Files (D52).** Harvester writes fetched files straight into the enclave's shared content-addressed pool, `{root}/{ab}/{cd}/{sha256}`, and records a ref in `pool.refs`.
+
+- **Writes:** to `{root}/tmp/<uuid>`, then fsync, hash and rename into place. If the target already exists, the bytes are identical.
+- **Delivery moves no bytes:** the manifest names `pool://<sha256>` (D53), Grimoire verifies the hash in place and adds its own ref.
+- **Harvester drops its ref** once every delivery referencing the file has a terminal outcome (D4).
+- **Deletion:** a GC worker is the only deleter. A file goes only when its sha256 has zero refs, no non-terminal delivery references it, and it has been unreferenced for at least 24 h.
+- **Permissions:** service users share a group; directories are setgid 2775.
+
+The path function and write rule live in `grimoire-contracts`, so both sides compute them identically.
 
 **Code layout, reorganising the prototype:**
 

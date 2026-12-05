@@ -17,15 +17,23 @@ Grimoire and its extraction service do that.
 ## Decisions Harvester depends on (summary; see the Grimoire plan for the full rows)
 
 - **D33**: Harvester lives in this repo. `contracts/` stays in Grimoire's repo.
-- **D34**: Harvester has its own Postgres database (never shared with Grimoire) and a
-  content-addressed staging store. Its one content judgement is classifying fetched XML as
-  `structured`, `raw`, `partial` or `metadata_only`, which decides whether the PDF is also fetched.
-- **D23**: one image, two roles: `all` (beside Grimoire) and `edge` (standalone in a DMZ). The inner
-  Harvester always fetches from the edge.
+- **D34** (what remains of it): Harvester never parses. Its one content judgement is classifying
+  fetched XML as `structured`, `raw`, `partial` or `metadata_only`.
+- **D51**: one Postgres server, schemas `harvester` (ours), `grimoire` (no access), `c1` (versioned
+  views we own; Grimoire's only read path into our data) and `pool` (`refs`, RLS by owner).
+- **D52**: one content-addressed pool per enclave, `{root}/{ab}/{cd}/{sha256}`, written via
+  tmp → fsync → hash → rename. Harvester and Grimoire each hold refs; only the GC deletes files
+  (zero refs, no in-flight delivery, 24 h grace).
+- **D53**: C1 file URIs are `pool://<sha256>` inside an enclave, `https://` otherwise. Re-delivering a
+  file Grimoire already references gives `duplicate` and adds no ref.
+- **D54** (supersedes D23): `harvester-grimoire` inside, beside Grimoire (only it touches the pool and
+  Postgres); `harvester-dmz` optional, outside. The inside always pulls from the DMZ, which is
+  harvester-dmz with notify, harvester-dmz poll-only, or a bare SFTP drop (poll, done-marker). The
+  DMZ never sees the pool and holds content only until it's verified and fetched.
 - **D24**: each publisher is a small adapter over a shared base. Elsevier first. A config-only
   generic adapter is decided after the second publisher.
-- **D4**: Harvester is transient storage. A staged file is deleted only after Grimoire reports a
-  terminal status for every delivery that references it.
+- **D4** (refined by D52): Harvester drops its pool ref once every delivery referencing the file
+  has a terminal status.
 - **D37**: publisher content stays inside the institution's network. Nothing harvested goes to a
   personal machine or a public place, including this repo.
 - **D38**: TDM rights are settled with the publishers (the institutional token has data-mining
