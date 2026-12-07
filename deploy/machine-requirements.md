@@ -23,7 +23,7 @@ without IT's help, **planned** = needed by a later milestone.
 | --- | --- | --- | --- | --- |
 | Start on boot | the database, then the scheduler, must come back after a reboot | planned | manual: `deploy/postgres/cluster.sh start <dir>` | system services, or `loginctl enable-linger` for the service user so user units start at boot |
 | Service accounts | D52: separate `harvester` and `grimoire` users sharing one group for the pool | planned | both run as one personal account | two system users and a shared group; pool directories setgid 2775 |
-| Publisher volume | the pool, the database and Harvester's data (D37: stays inside) | in use | 100 GB, writable by ACL for the personal account | ≥250 GB, owned by the shared group; back-up policy for `postgres/` and `pool/`. Sizing below |
+| Publisher volume | the pool, the database and Harvester's data (D37: stays inside) | in use | 500 GB since 2026-12-07 (was 100 GB), writable by ACL for the personal account | owned by the shared group; back-up policy for `postgres/` and `pool/`. Sizing below |
 | Outbound HTTPS to the publisher APIs | inventory and fetch | in use | works | keep it allowed |
 | Rootless containers (user namespaces) | only if we ever run the compose stack here | not needed now | disabled (`max_user_namespaces = 0`) | nothing yet; the native install above replaces it |
 
