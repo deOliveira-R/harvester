@@ -75,10 +75,18 @@ The cluster runs as an ordinary user with `deploy/postgres/cluster.sh` (binaries
 `deploy/postgres/enclave.sql` moves to grimoire-contracts at H2. Ask before changing the data model
 (same rule as Grimoire).
 
-**Next: H1 · Contract draft** (gate: `human`). The C1 OpenAPI, manifest JSON Schema (with
-`pool://` file URIs, D53) and fixtures, written with the Grimoire session in Grimoire's repo
-under `contracts/payload/v1/`, and reviewed by Rodrigo. The `c1` views belong to the contract
-too. Not yet: the scheduler, the file server, the DMZ role, a second publisher.
+**H1 · Contract draft: done** (approved by Rodrigo, 2026-12-07). C1 v1 is frozen as
+`c1-v1.0-draft` in the Grimoire repo, `contracts/payload/v1/`: `openapi.yaml`,
+`manifest.schema.json`, 14 synthetic fixtures with `expected.json`, and the conformance suite.
+Harvester drafted the schema and fixtures, Grimoire the OpenAPI and suite (D55, D56).
+`c1.works_v1` (in `core/db.py`) is Grimoire's read path into the inventory.
+
+**Now: H2 · Kit** (gate: `auto`). Grimoire builds the mock Grimoire, the mock file server and
+CI, and publishes `grimoire-contracts`. Harvester builds its C1 client against the mock: the
+`deliveries` table, manifests built from the inventory and validated before sending,
+`harvester deliver`, status polling, and dropping pool refs on terminal outcomes (D4, D52).
+Contract changes still go to the Grimoire session. Not yet: the scheduler, the HTTPS file server,
+the DMZ role, a second publisher.
 
 ## Real data on this machine (not in the repo)
 

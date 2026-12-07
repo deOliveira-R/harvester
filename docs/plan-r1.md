@@ -1,6 +1,6 @@
 # R1 · Harvester interface (copy)
 
-> Copied from Grimoire's v2 plan (`.claude/plans/v2-living-plan.md`, commit 229431f), region R1. **The Grimoire plan is authoritative**: if this copy and it disagree, the Grimoire plan wins. Decisions cited as Dnn are in that plan's decision log; the ones Harvester depends on are summarised in this repo's CLAUDE.md.
+> Copied from Grimoire's v2 plan (`.claude/plans/v2-living-plan.md`, commit 7cd35bb, tag `c1-v1.0-draft`), region R1. **The Grimoire plan is authoritative**: if this copy and it disagree, the Grimoire plan wins. Decisions cited as Dnn are in that plan's decision log; the ones Harvester depends on are summarised in this repo's CLAUDE.md. The C1 files themselves (OpenAPI, manifest schema, fixtures, conformance suite) are in the Grimoire repo under `contracts/payload/v1/`.
 
 Harvester acquires literature from publishers and hands it to Grimoire through contract C1, the Payload API. This section defines C1, its conformance kit, and Harvester's own design as far as Grimoire depends on it. Harvester's code lives in its own repo (D33).
 
@@ -16,7 +16,7 @@ Harvester acquires literature from publishers and hands it to Grimoire through c
 | Temporary storage until acknowledged | owns | — |
 | Permanent storage, dedup, identification, parsing, OCR, embedding | — | owns |
 | Deciding whether a record is new, a duplicate or a new version | — | owns, and reports back |
-| Licence terms per source | records `license_id` | stores it with every file |
+| Licence of each file (metadata, D56) | records `license_id` | stores and shows it; never gates on it |
 
 Harvester never writes to Grimoire's database or file store, and Grimoire never calls publishers. On the NAS there is no Harvester. The local ingest paths (`grimoire ingest`, Zotero import, a future upload form) build the same manifest internally and go through the same code.
 
@@ -125,7 +125,7 @@ Harvester announces a payload. Grimoire pulls the files, verifies them and repor
 | --- | --- | --- |
 | `received` | working | manifest accepted, fetching not started |
 | `fetching` | working | files being fetched and verified |
-| `stored` | terminal | every record ended `created`, `merged`, `new_version` or `duplicate` |
+| `stored` | terminal | every record ended `created`, `merged`, `new_version`, `duplicate` or `attached` |
 | `partially_stored` | terminal | at least one record `rejected`, at least one not |
 | `rejected` | terminal | every record `rejected`, or the manifest failed after acceptance |
 
@@ -156,6 +156,7 @@ Harvester announces a payload. Grimoire pulls the files, verifies them and repor
 | `merged` | added to an existing item |
 | `new_version` | new file for an existing item, e.g. a correction |
 | `duplicate` | identical file already stored; nothing changed |
+| `attached` | a notice (correction, retraction, withdrawal) applied to its target work (D55) |
 | `rejected` | with an error code |
 
 These outcomes are the ledger for invariant 1 (D30).
@@ -200,10 +201,11 @@ A manifest is one payload: a source, and up to 1,000 records. Each record has id
 | --- | --- |
 | `payload_id` | unique per Harvester, stable across retries; the idempotency key |
 | `source.channel` | `tdm-api`, `sftp`, `manual`, `local` (NAS ingest paths) |
+| `source.license_id` | optional on every channel. Recorded as metadata (D56); a publisher record without one is stored and flagged, not rejected |
 | `record.kind` | `work` (a paper, book, chapter or report), or a notice: `correction`, `retraction` or `withdrawal`, which points at an existing work by identifiers |
 | `identifiers` | at least one of `doi`, `pii`, `publisher_id`, `isbn`, `report_number`; DOI lowercased |
 | `metadata` | CSL-JSON; trusted above GROBID extraction, below manual edits |
-| `xml_kind` | Harvester's classification: `structured`, `raw`, `partial`, `metadata_only`; optional |
+| `xml_kind` | Harvester's classification: `structured`, `raw`, `partial`, `metadata_only`, or `none` (fetched, no XML from the publisher, D55); optional |
 | `files[].role` | `fulltext_pdf`, `fulltext_xml`, `fulltext_epub`, `page_images`, `supplement`, `metadata_xml` |
 | `files[].xml_profile` | `jats`, `elsevier-ja`, `springer-a++`, `other`; `structured: false` marks raw-body XML |
 | Limits | ≤ 1,000 records and ≤ 5 MB of manifest JSON per payload; no limit on file sizes |
@@ -250,7 +252,8 @@ The ~12 fixtures:
 - a hash mismatch;
 - a duplicate;
 - an oversize payload;
-- an unknown field.
+- an unknown field;
+- a publisher payload with no licence, which is still stored (D56).
 
 The two prototype articles are the first real fixtures:
 - **Modern:** a 2025 Progress in Nuclear Energy article with structured XML, PDF, figures and a supplement.
@@ -258,8 +261,9 @@ The two prototype articles are the first real fixtures:
 
 ### Milestones and gates
 
-- [ ] **H0 · Port the prototype** `human`: Harvester repo created; `elsevier_access` moved into the layout above with no new features. `harvester inventory` runs for the three target journals (D45) and reproduces the prototype's counts for them. A Harvester test forbids importing Grimoire code. Secrets come only from config.
-- [ ] **H1 · Contract draft** `human`: OpenAPI, JSON Schema and fixtures reviewed by Rodrigo; frozen as `v1.0-draft`.
+- [x] **H0 · Port the prototype** `human`, **closed 2026-12-04**: Harvester repo created; `elsevier_access` moved into the layout above with no new features. `harvester inventory` runs for the three target journals (D45) and reproduces the prototype's counts for them. A Harvester test forbids importing Grimoire code. Secrets come only from config.
+  - Done as specified, then extended with Rodrigo's approval: plain `requests` (D48), ScienceDirect inventory (D49), PDF plus any XML (D50), Postgres and the shared pool (D51, D52). The SQLite inventory is retired.
+- [x] **H1 · Contract draft** `human`, **approved 2026-12-07**: OpenAPI, JSON Schema and fixtures reviewed by Rodrigo; frozen as `v1.0-draft` (git tag `c1-v1.0-draft`). Drafted jointly by the Grimoire and Harvester sessions in `contracts/payload/v1/`: `openapi.yaml`, `manifest.schema.json`, 14 synthetic fixtures with `expected.json`, and the conformance suite. Additions beyond this section's original text are D55 and D56.
 - [ ] **H2 · Kit** `auto`: mock Grimoire, mock file server and conformance suite pass against each other in CI; `grimoire-contracts` published.
 - [ ] **H3 · Grimoire implementation** `auto`: `/api/ingest/v1` on Postgres (needs S1). Every fixture gives its expected outcome; re-sending every fixture changes nothing; the D30 ledger reconciles.
 - [ ] **H4 · Local sources** `auto`: `grimoire ingest` and the Zotero import go through the same manifest path; the v1 ingest tests still pass.
