@@ -1,6 +1,6 @@
 # R1 · Harvester interface (copy)
 
-> Copied from Grimoire's v2 plan (`.claude/plans/v2-living-plan.md`, commit 7cd35bb, tag `c1-v1.0-draft`), region R1. **The Grimoire plan is authoritative**: if this copy and it disagree, the Grimoire plan wins. Decisions cited as Dnn are in that plan's decision log; the ones Harvester depends on are summarised in this repo's CLAUDE.md. The C1 files themselves (OpenAPI, manifest schema, fixtures, conformance suite) are in the Grimoire repo under `contracts/payload/v1/`.
+> Copied from Grimoire's v2 plan (`.claude/plans/v2-living-plan.md`, commit 2c8d129), region R1. **The Grimoire plan is authoritative**: if this copy and it disagree, the Grimoire plan wins. Decisions cited as Dnn are in that plan's decision log; the ones Harvester depends on are summarised in this repo's CLAUDE.md. The C1 files themselves (OpenAPI, manifest schema, fixtures, conformance suite) are in the Grimoire repo under `contracts/` (package `grimoire-contracts`, import `grimoire_contracts`).
 
 Harvester acquires literature from publishers and hands it to Grimoire through contract C1, the Payload API. This section defines C1, its conformance kit, and Harvester's own design as far as Grimoire depends on it. Harvester's code lives in its own repo (D33).
 
@@ -236,13 +236,13 @@ The kit lets Harvester be built and tested against the contract with no running 
 
 | Piece | Path in the Grimoire repo | Used by |
 | --- | --- | --- |
-| OpenAPI spec | `contracts/payload/v1/openapi.yaml` | both |
-| Manifest JSON Schema | `contracts/payload/v1/manifest.schema.json` | Harvester validates before sending |
-| Fixtures (~12 payloads) | `contracts/payload/v1/fixtures/` | both (list below) |
-| Mock Grimoire | `grimoire contract mock payload --port 8099` | Harvester's CI: accepts payloads, fetches files, returns scripted outcomes |
-| Mock Harvester file server | `grimoire contract mock files --dir fixtures/` | Grimoire's CI |
-| Conformance suite | `pytest contracts/payload/v1/conformance/ --target <url>` | runs against either side's real implementation |
-| Package | `grimoire-contracts` (D33) | Harvester pins a version |
+| OpenAPI spec | `contracts/src/grimoire_contracts/payload/v1/openapi.yaml` | both |
+| Manifest JSON Schema | `contracts/src/grimoire_contracts/payload/v1/manifest.schema.json`; `grimoire_contracts.payload.validate_manifest()` | Harvester validates before sending |
+| Fixtures (14 payloads) | `contracts/src/grimoire_contracts/payload/v1/fixtures/`, with `expected.json` | both (list below) |
+| Mock Grimoire | `python -m grimoire_contracts.mock payload --port 8099 --pool-root DIR` | Harvester's tests: in-memory C1 server; verifies `pool://` and `https://` files, gives D55 outcomes; no Postgres |
+| Mock Harvester file server | `python -m grimoire_contracts.mock files --port 8098 [--certfile --keyfile]` | Grimoire's CI; HTTPS with a throwaway cert, since C1 file URIs are `https://` |
+| Conformance suite | `pytest contracts/conformance/ --target <url> --pool-root <dir> --files-base <url>` | runs against either side's real implementation |
+| Package | `grimoire-contracts` in `contracts/` (D33): schema, fixtures, `validate_manifest`, the D52 `pool_path` and write rule, enums, mocks; depends on jsonschema only, never imports `grimoire` | Harvester pins a tag: `grimoire-contracts @ git+https://github.com/deOliveira-R/grimoire.git@contracts-v1.0.0#subdirectory=contracts` |
 
 The ~12 fixtures:
 - valid single-record and multi-record payloads;
@@ -264,7 +264,8 @@ The two prototype articles are the first real fixtures:
 - [x] **H0 · Port the prototype** `human`, **closed 2026-12-04**: Harvester repo created; `elsevier_access` moved into the layout above with no new features. `harvester inventory` runs for the three target journals (D45) and reproduces the prototype's counts for them. A Harvester test forbids importing Grimoire code. Secrets come only from config.
   - Done as specified, then extended with Rodrigo's approval: plain `requests` (D48), ScienceDirect inventory (D49), PDF plus any XML (D50), Postgres and the shared pool (D51, D52). The SQLite inventory is retired.
 - [x] **H1 · Contract draft** `human`, **approved 2026-12-07**: OpenAPI, JSON Schema and fixtures reviewed by Rodrigo; frozen as `v1.0-draft` (git tag `c1-v1.0-draft`). Drafted jointly by the Grimoire and Harvester sessions in `contracts/payload/v1/`: `openapi.yaml`, `manifest.schema.json`, 14 synthetic fixtures with `expected.json`, and the conformance suite. Additions beyond this section's original text are D55 and D56.
-- [ ] **H2 · Kit** `auto`: mock Grimoire, mock file server and conformance suite pass against each other in CI; `grimoire-contracts` published.
+- [x] **H2 · Kit** `auto`, **approved 2026-12-08**: mock Grimoire, mock file server and conformance suite pass against each other in CI; `grimoire-contracts` published.
+  - `grimoire-contracts` 1.0.1 (tags `contracts-v1.0.0`, `contracts-v1.0.1`): schema, fixtures, `validate_manifest`, the D52 pool rules, enums and mocks; conformance 27/27 mock-against-mock in Grimoire's CI. Harvester's C1 client (`harvester deliver`) runs against the mock in its own CI and uses the package's pool writer, so there is one implementation.
 - [ ] **H3 · Grimoire implementation** `auto`: `/api/ingest/v1` on Postgres (needs S1). Every fixture gives its expected outcome; re-sending every fixture changes nothing; the D30 ledger reconciles.
 - [ ] **H4 · Local sources** `auto`: `grimoire ingest` and the Zotero import go through the same manifest path; the v1 ingest tests still pass.
 - [ ] **H5 · Real Harvester** `site`: the three journals end to end at the institutional site; conformance suite green against the real Harvester; XML kind measured per journal and year; contract `v1.0` tagged.

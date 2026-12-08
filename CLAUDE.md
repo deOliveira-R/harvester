@@ -81,12 +81,16 @@ The cluster runs as an ordinary user with `deploy/postgres/cluster.sh` (binaries
 Harvester drafted the schema and fixtures, Grimoire the OpenAPI and suite (D55, D56).
 `c1.works_v1` (in `core/db.py`) is Grimoire's read path into the inventory.
 
-**Now: H2 · Kit** (gate: `auto`). Grimoire builds the mock Grimoire, the mock file server and
-CI, and publishes `grimoire-contracts`. Harvester builds its C1 client against the mock: the
-`deliveries` table, manifests built from the inventory and validated before sending,
-`harvester deliver`, status polling, and dropping pool refs on terminal outcomes (D4, D52).
-Contract changes still go to the Grimoire session. Not yet: the scheduler, the HTTPS file server,
-the DMZ role, a second publisher.
+**H2 · Kit: done** (approved by Rodrigo, 2026-12-08). `grimoire-contracts` 1.0.1 (pinned in
+`pyproject.toml`) supplies the schema, `validate_manifest`, the pool rules (`core/pool.py` only
+re-exports them) and the mock Grimoire. Harvester's C1 client is `core/c1_client.py` with
+`publishers/elsevier/manifest_record.py`: `harvester deliver` builds, sends, polls and releases
+pool refs; `deliveries` and `delivery_records` are its ledger. CI runs the offline suite on push.
+
+**Next: H3** is Grimoire's (`/api/ingest/v1` on Postgres, after S1). Harvester's first real
+delivery (`harvester deliver --limit 10`) waits for that endpoint; the Grimoire session will give
+the URL and token. Not yet: the scheduler, the HTTPS file server, the DMZ role, a second
+publisher.
 
 ## Real data on this machine (not in the repo)
 
