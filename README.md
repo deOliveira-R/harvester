@@ -26,7 +26,8 @@ deploy/postgres/ enclave.sql (roles, schemas, pool.refs) and cluster.sh (a user-
 attic/           the prototype's EPUB/TEI parsers, bound for Grimoire's extraction service
 ```
 
-The scheduler, C1 client, file server and the edge role arrive in H1 and later.
+H1 (the C1 contract) is approved. The C1 client (`harvester deliver`) is built in H2 against
+Grimoire's mock; the scheduler, the HTTPS file server and the edge role come later.
 
 ## Run
 
@@ -43,6 +44,8 @@ harvester inventory --publisher elsevier --source scopus --all-journals --priori
 harvester fetch --publisher elsevier --pii "S0149-1970(02)00098-7"
 harvester fetch --publisher elsevier --journal progress-in-nuclear-energy --year 2024 --limit 10
 harvester status downloads
+harvester deliver --publisher elsevier --limit 100   # C1: build, send, poll, release refs
+harvester status deliveries
 harvester probe --publisher elsevier --quick
 ```
 

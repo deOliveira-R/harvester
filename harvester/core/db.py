@@ -13,7 +13,7 @@ enclave's Postgres database (D51); the harvester role owns that schema and reads
 or writes nothing else except its own rows in pool.refs. The schemas, roles and
 pool.refs come from deploy/postgres/enclave.sql. Objects name no path: a file's
 place in the pool follows from its sha256 (D52, harvester.core.pool).
-`deliveries` arrives with the C1 client (H1).
+`deliveries` and `delivery_records` are the C1 client's ledger (H2, harvester.core.c1_client).
 
 SQL in this package is written with `?` placeholders; Connection translates them
 to psycopg's. No SQL text here contains a literal `?` or `%`.
@@ -171,6 +171,40 @@ CREATE TABLE IF NOT EXISTS inventory_shards (
     updated_at TEXT NOT NULL,
     PRIMARY KEY (publisher_key, source, journal_key, year)
 );
+
+-- C1 deliveries (H2). manifest_json is the exact text sent; a re-send sends it again,
+-- never a regenerated manifest (C1: the manifest is immutable).
+CREATE TABLE IF NOT EXISTS deliveries (
+    payload_id TEXT PRIMARY KEY,
+    publisher_key TEXT NOT NULL REFERENCES publishers(key),
+    manifest_json TEXT NOT NULL,
+    record_count INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'built',
+    http_status INTEGER,
+    last_error TEXT,
+    created_at TEXT NOT NULL,
+    sent_at TEXT,
+    finished_at TEXT,
+    refs_released_at TEXT,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_deliveries_status ON deliveries(status);
+
+-- One row per record of a delivery: which work it carries and how Grimoire answered.
+CREATE TABLE IF NOT EXISTS delivery_records (
+    payload_id TEXT NOT NULL REFERENCES deliveries(payload_id),
+    record_id TEXT NOT NULL,
+    publisher_key TEXT NOT NULL,
+    work_key TEXT NOT NULL,
+    outcome TEXT,
+    item_id TEXT,
+    error_code TEXT,
+    error_message TEXT,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (payload_id, record_id),
+    FOREIGN KEY (publisher_key, work_key) REFERENCES works(publisher_key, work_key)
+);
+CREATE INDEX IF NOT EXISTS idx_delivery_records_work ON delivery_records(publisher_key, work_key);
 """
 
 # Columns of `journals` that are not publisher-specific. Anything else in a

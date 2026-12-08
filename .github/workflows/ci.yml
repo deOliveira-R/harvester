@@ -1,0 +1,25 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    # Offline tests only: synthetic data, a throwaway Postgres cluster (pgserver's
+    # binaries, as on the site) and Grimoire's mock for C1. No credentials, no
+    # publisher content (D37). The live count test (-m live) stays manual.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4.2.2
+      - uses: actions/setup-python@v5.6.0
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: pip install -e ".[test]"
+      - name: Tests
+        run: pytest -q -p no:cacheprovider

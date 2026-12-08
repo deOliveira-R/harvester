@@ -6,7 +6,10 @@ renamed into place; if the target already exists the bytes are identical, and th
 temporary file is dropped. Nothing here deletes a pool file: that is the GC's job,
 for sha256s no one holds a ref on (pool.refs, written by harvester.core.db).
 
-The path function and write rule move to grimoire-contracts once it exists (H2).
+The path rule comes from grimoire-contracts (one rule for both sides). The writer here
+is Harvester's own, stricter than the package's: it hashes the bytes on disk after the
+fsync rather than the bytes in memory, fsyncs the directory after the rename, and sets
+the setgid directory mode and read-only file mode D52 asks for.
 """
 
 import hashlib
@@ -14,6 +17,8 @@ import os
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
+
+from grimoire_contracts.pool import pool_path
 
 DIR_MODE = 0o2775  # setgid: service users share the pool's group (D52)
 FILE_MODE = 0o444  # content-addressed files never change
@@ -27,7 +32,8 @@ class StoredFile:
 
 
 def path_for(root: Path, sha256: str) -> Path:
-    return Path(root) / sha256[:2] / sha256[2:4] / sha256
+    """D52's layout, {root}/{ab}/{cd}/{sha256}, as grimoire-contracts defines it."""
+    return pool_path(root, sha256)
 
 
 def sha256_of(path: Path) -> str:

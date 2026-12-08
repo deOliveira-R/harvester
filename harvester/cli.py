@@ -10,7 +10,8 @@
     harvester status    inventory | catalog | downloads
 
 Files go into the enclave's shared pool (`pool_root`), the inventory into the
-enclave database (`database`, D51). `deliver` (C1) arrives in H1.
+enclave database (`database`, D51). `deliver` hands fetched works to Grimoire over C1
+(`grimoire_url`, `grimoire_token`).
 """
 
 import argparse
@@ -88,6 +89,14 @@ def build_parser() -> argparse.ArgumentParser:
     probe.add_argument("--quick", action="store_true", help="One low-volume request instead of the full audit.")
     probe.add_argument("--output", type=Path, default=None, help="Audit report path (default data/<publisher>_capability_audit.json).")
 
+    deliver = with_publisher(sub.add_parser(
+        "deliver", help="Hand fetched works to Grimoire (C1): build, send, poll, release refs."))
+    deliver.add_argument("--limit", type=int, default=0, help="Build payloads for at most this many works.")
+    deliver.add_argument("--batch-size", type=int, default=1000, help="Records per payload (max 1,000).")
+    deliver.add_argument("--build-only", action="store_true", help="Build and store payloads; send nothing.")
+    deliver.add_argument("--poll-only", action="store_true", help="Only poll sent payloads and release refs.")
+    deliver.add_argument("--grimoire", default=None, help="Grimoire base URL (default: `grimoire_url`).")
+
     journals = sub.add_parser("journals", help="Journal catalog.")
     jsub = journals.add_subparsers(dest="journals_command", required=True)
     jsub.add_parser("list", help="Journals with work counts.")
@@ -101,7 +110,7 @@ def build_parser() -> argparse.ArgumentParser:
     enrich.add_argument("--dry-run", action="store_true")
 
     status = sub.add_parser("status", help="Summaries, or where a work's files are.")
-    status.add_argument("what", choices=["inventory", "catalog", "downloads", "config", "where"])
+    status.add_argument("what", choices=["inventory", "catalog", "downloads", "deliveries", "config", "where"])
     status.add_argument("key", nargs="?", default=None, help="where: a work key, PII or DOI.")
     return parser
 
@@ -344,6 +353,16 @@ def cmd_status(args: argparse.Namespace, source: ConfigSource, settings: Harvest
 
     if args.what == "where":
         return cmd_where(args, settings, database)
+    if args.what == "deliveries":
+        from harvester.core import c1_client
+
+        with db.connect(database) as conn:
+            _seed(conn, args.journals)
+            for row in c1_client.summary(conn):
+                print("%s | %s | payloads=%s | records=%s | stored=%s | rejected=%s" % (
+                    row["publisher_key"], row["status"], row["payloads"], row["records"],
+                    row["stored"] or 0, row["rejected"] or 0))
+        return 0
 
     with db.connect(database) as conn:
         _seed(conn, args.journals)
@@ -369,6 +388,36 @@ def cmd_status(args: argparse.Namespace, source: ConfigSource, settings: Harvest
                     row["publisher_key"], row["xml_status"], row["xml_kind"], row["pdf_status"],
                     row["pdf_required"], row["works"],
                 ))
+    return 0
+
+
+def cmd_deliver(args: argparse.Namespace, settings: HarvesterSettings, database: str) -> int:
+    import importlib
+    from importlib.metadata import version
+
+    from harvester.core import c1_client
+
+    adapter_cls = publishers.adapters()[args.publisher]
+    build_record = importlib.import_module(
+        "harvester.publishers.%s.manifest_record" % args.publisher).build_record
+    source = {"publisher": adapter_cls.name, "publisher_key": adapter_cls.key, "channel": "tdm-api",
+              "harvester_version": version("harvester")}
+    with db.connect(database) as conn:
+        _seed(conn, args.journals)
+        if not args.poll_only:
+            built = c1_client.build_payloads(conn, args.publisher, source, build_record,
+                                             limit=args.limit, batch_size=args.batch_size)
+            print("Built %d payload(s): %s" % (len(built), ", ".join(built) or "nothing to deliver"))
+            if args.build_only:
+                return 0
+        url = args.grimoire or settings.grimoire_url
+        if not url:
+            raise SystemExit("No Grimoire configured: set `grimoire_url` or pass --grimoire.")
+        client = c1_client.Client(url, settings.grimoire_token)
+        if not args.poll_only:
+            print("Sent: %s" % (c1_client.send(conn, client, args.publisher) or "nothing"))
+        print("Polled: %s" % (c1_client.poll(conn, client, args.publisher) or "nothing in flight"))
+        print("Released: %s" % c1_client.release_refs(conn, args.publisher))
     return 0
 
 
@@ -415,6 +464,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         return cmd_probe(args, source, settings)
     if args.command == "journals":
         return cmd_journals(args, source, database)
+    if args.command == "deliver":
+        return cmd_deliver(args, settings, database)
     return cmd_status(args, source, settings, database)
 
 

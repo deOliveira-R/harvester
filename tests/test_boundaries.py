@@ -42,6 +42,17 @@ def test_no_module_imports_grimoire():
     assert not offenders, offenders
 
 
+def test_contracts_package_is_the_only_grimoire_import():
+    """grimoire_contracts (D33, H2) is allowed: it is the contract, not Grimoire's code."""
+    contract_users = {
+        str(path.relative_to(REPO))
+        for path in _python_files()
+        for module in _imported_modules(path)
+        if module.split(".")[0] == "grimoire_contracts"
+    }
+    assert {"harvester/core/c1_client.py", "harvester/core/pool.py"} <= contract_users
+
+
 def _tracked_config_files():
     out = subprocess.run(
         ["git", "ls-files", "--cached", "--others", "--exclude-standard"],

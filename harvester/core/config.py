@@ -91,6 +91,8 @@ class HarvesterSettings:
     data_dir: Path
     database: str
     pool_root: Path
+    grimoire_url: str = ""
+    grimoire_token: str = ""
 
     @classmethod
     def load(cls, source: ConfigSource) -> "HarvesterSettings":
@@ -99,4 +101,6 @@ class HarvesterSettings:
             data_dir=data_dir,
             database=str(source.get("HARVESTER_DATABASE", "database", default="")),
             pool_root=Path(source.get("HARVESTER_POOL", "pool_root", default=data_dir / "pool")),
+            grimoire_url=str(source.get("GRIMOIRE_URL", "grimoire_url", default="")),
+            grimoire_token=str(source.get("GRIMOIRE_TOKEN", "grimoire_token", default="")),
         )
