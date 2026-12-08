@@ -12,7 +12,7 @@ dependencies = [
     "requests>=2.31,<3",
     "psycopg[binary]>=3.2,<4",
     # Contract C1 (D33): schema, validation, pool layout, fixtures and the mock Grimoire.
-    "grimoire-contracts @ git+https://github.com/deOliveira-R/grimoire.git@contracts-v1.0.0#subdirectory=contracts",
+    "grimoire-contracts @ git+https://github.com/deOliveira-R/grimoire.git@contracts-v1.0.1#subdirectory=contracts",
 ]
 
 [project.optional-dependencies]
